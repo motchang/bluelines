@@ -19,7 +19,7 @@ const QUIET_WAIT: Duration = Duration::from_millis(1500);
 struct Server {
     child: Child,
     port: u16,
-    /// The server's TMPDIR, which its token file goes under.
+    /// The server's XDG_RUNTIME_DIR, which its token file goes under.
     state: tempfile::TempDir,
     token: String,
     /// The view key a redeemed ticket gave.
@@ -32,8 +32,7 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_blueline"))
             .args(["serve", "--port", "0"])
             .env_remove("BLUELINE_PORT")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env("TMPDIR", state.path())
+            .env("XDG_RUNTIME_DIR", state.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -68,7 +67,7 @@ impl Server {
         server
     }
 
-    /// The token file, in the one `blueline-<uid>` directory under TMPDIR.
+    /// The token file, in the one `blueline-<uid>` directory under XDG_RUNTIME_DIR.
     fn token_path(&self) -> PathBuf {
         let dir = std::fs::read_dir(self.state.path())
             .unwrap()

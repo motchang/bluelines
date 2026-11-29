@@ -55,7 +55,8 @@ pub enum Holder {
     OtherBlueline,
     /// Something that says it is blueline but cannot prove it knows the
     /// token: a blueline that keeps its token somewhere else (another
-    /// `XDG_RUNTIME_DIR` or `TMPDIR`), one from before tokens, or a process
+    /// `XDG_RUNTIME_DIR`, or a version that went by `TMPDIR`), one from
+    /// before tokens, or a process
     /// that took the port to pass itself off as one. It is asked to stop, and
     /// told nothing else.
     Unverified,
@@ -358,8 +359,8 @@ impl Server {
         self.trusted.replace(None);
         if !asked {
             return Err(Failure::new(format!(
-                "the server on port {} would not stop - it may be a blueline that keeps its token somewhere else (another XDG_RUNTIME_DIR or TMPDIR), or a process passing itself off as one; stop it by hand, or set BLUELINE_PORT to another port",
-                self.port
+                "the server on port {port} would not stop - it may be a blueline that keeps its token somewhere else (an older version, or one started with another XDG_RUNTIME_DIR), or a process passing itself off as one; stop it by hand (`lsof -nP -iTCP:{port} -sTCP:LISTEN` shows its pid), or set BLUELINE_PORT to another port",
+                port = self.port
             )));
         }
         let deadline = Instant::now() + Duration::from_secs(5);

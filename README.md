@@ -126,7 +126,10 @@ does anything else - the query is not a way to ask this server to read a file.
 The loopback port is open to every user and process on the machine, so the
 server trusts none of them for being local. When it starts it writes a random
 token to `blueline-<uid>/server-<port>.token` under `$XDG_RUNTIME_DIR`, or
-`$TMPDIR` or `/tmp` without one, in a directory and file only you can read.
+without one under your own temporary directory (on macOS the per-user one in
+`/var/folders`, elsewhere `/tmp`), in a directory and file only you can read.
+`$TMPDIR` is not used, since sandboxes, terminal multiplexers and per-directory
+environments each set their own.
 Registering a file, stopping the server and asking for a page ticket all need
 that token. Pages, their images and their reload streams need a view key
 instead, which a browser gets by visiting a preview URL with a single-use ticket
@@ -182,9 +185,10 @@ for it. One that cannot answer the challenge is asked to stop without being sent
 the token, and if it does not, blueline says so and leaves it running: no
 process is ever signalled. Something on the port that does not say it is
 blueline is left alone too, and blueline refuses to preview through it; stop it,
-or set `BLUELINE_PORT` to another port. The CLI and the server find the token
-through the same environment variables, so a server started from a shell with
-another `XDG_RUNTIME_DIR` or `TMPDIR` cannot be told apart from an impostor.
+or set `BLUELINE_PORT` to another port. A server started with another
+`XDG_RUNTIME_DIR` keeps its token where the CLI does not look, so it cannot be
+told apart from an impostor; find it with `lsof -nP -iTCP:<port> -sTCP:LISTEN`
+and stop it by hand.
 
 ## Claude Code skill
 
