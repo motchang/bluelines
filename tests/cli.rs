@@ -200,8 +200,8 @@ impl Env {
                 format!("{}{}", self.bin.display(), self.system_path),
             )
             .env("BLUELINE_PORT", self.port.to_string())
+            .env("XDG_RUNTIME_DIR", self.dir.path())
             .env("TMPDIR", self.dir.path())
-            .env_remove("XDG_RUNTIME_DIR")
             .env("XDG_STATE_HOME", self.dir.path())
             .env("FAKE_DIR", self.dir.path())
             .env_remove("HERDR_TAB_ID")
@@ -327,6 +327,40 @@ fn previews_in_a_browser_tab_and_stops() {
     );
     let out = env.ok(&["--stop"]);
     assert_eq!(out, format!("blueline: no server on {}\n", env.port));
+}
+
+#[test]
+fn another_tmpdir_finds_the_same_server() {
+    // A sandboxed agent, a terminal multiplexer or a per-directory environment
+    // can each hand the CLI its own TMPDIR. The token is not kept under it, so
+    // the server one of them started is still recognised from the others.
+    // Without XDG_RUNTIME_DIR the token goes to this user's real temporary
+    // directory; its name carries this test's port, and stopping removes it.
+    let env = Env::new(false);
+    let file = env.markdown("a.md");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = |tmpdir: &Path, args: &[&str]| {
+        let out = env
+            .command(args)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("TMPDIR", tmpdir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "blueline {args:?} with TMPDIR={}: {}",
+            tmpdir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(env.dir.path(), &[file.to_str().unwrap()]);
+    run(elsewhere.path(), &[file.to_str().unwrap()]);
+    assert_eq!(env.opened().len(), 2);
+    assert_eq!(
+        run(elsewhere.path(), &["--stop"]),
+        format!("blueline: stopped the server on {}\n", env.port)
+    );
 }
 
 #[test]

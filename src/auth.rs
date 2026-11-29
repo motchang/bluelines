@@ -98,17 +98,55 @@ fn euid() -> u32 {
 }
 
 /// The directory the token files live in: `blueline-<uid>` under
-/// `$XDG_RUNTIME_DIR` when there is one, else under `$TMPDIR` or `/tmp`. The
-/// server inherits the environment of the CLI that starts it, so both look in
-/// the same place.
+/// `$XDG_RUNTIME_DIR` when there is one, else under this user's own temporary
+/// directory (see `user_temp_dir`).
+///
+/// It is not `$TMPDIR`. That changes from one process to the next - a
+/// sandboxed agent, a terminal multiplexer, a per-directory environment all
+/// set their own - and a CLI that looked under another `$TMPDIR` than the
+/// running server could not tell it from an impostor, so it could neither use
+/// nor replace it.
 pub fn state_dir() -> PathBuf {
-    let base = ["XDG_RUNTIME_DIR", "TMPDIR"]
-        .iter()
-        .filter_map(std::env::var_os)
+    state_base(std::env::var_os("XDG_RUNTIME_DIR")).join(format!("blueline-{}", euid()))
+}
+
+fn state_base(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    runtime_dir
         .map(PathBuf::from)
-        .find(|dir| dir.is_absolute())
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join(format!("blueline-{}", euid()))
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(user_temp_dir)
+}
+
+/// The temporary directory this user has whatever `$TMPDIR` says: on macOS
+/// the per-user one under `/var/folders` that `$TMPDIR` normally points at,
+/// elsewhere `/tmp`.
+fn user_temp_dir() -> PathBuf {
+    #[cfg(target_vendor = "apple")]
+    if let Some(dir) = darwin_user_temp_dir() {
+        return dir;
+    }
+    PathBuf::from("/tmp")
+}
+
+#[cfg(target_vendor = "apple")]
+fn darwin_user_temp_dir() -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: confstr writes at most buf.len() bytes, NUL included, and
+    // returns the length it needs, NUL included, or 0 on failure.
+    let needed = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if needed == 0 || needed > buf.len() {
+        return None;
+    }
+    let dir = PathBuf::from(OsStr::from_bytes(&buf[..needed - 1]));
+    dir.is_absolute().then_some(dir)
 }
 
 /// The token file of the server on `port`.
@@ -206,6 +244,17 @@ pub fn remove_token(port: u16, token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_base_is_the_runtime_dir_else_the_user_temp_dir() {
+        assert_eq!(
+            state_base(Some("/run/user/501".into())),
+            PathBuf::from("/run/user/501")
+        );
+        assert_eq!(state_base(Some("relative".into())), user_temp_dir());
+        assert_eq!(state_base(None), user_temp_dir());
+        assert!(user_temp_dir().is_absolute());
+    }
 
     #[test]
     fn proofs_hold_only_for_the_same_token_and_challenge() {
