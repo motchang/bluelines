@@ -1,6 +1,6 @@
 {
   "name": "blueline",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Preview markdown and mermaid with blueline, and inspect the rendered page from an agent",
   "author": {
     "name": "motchang",
