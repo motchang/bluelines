@@ -122,6 +122,14 @@ in this tab even while a browser tab is open on one, and points at `--term`.
 `?file=` only serves paths that were registered by previewing them. A markdown
 file sitting on disk that blueline was never pointed at comes back 404, and so
 does anything else - the query is not a way to ask this server to read a file.
+A relative link or image in a preview is followed only to a file inside the git
+work tree of the file blueline was pointed at, or, outside one, inside that
+file's directory, however many links away the document is. Only a `.git` you
+own counts, and your home directory itself never does, so a dotfiles
+repository there does not open up all of it. A file reached by a link is checked
+against that root again each time it is read. A link starting with `/` is taken
+from the linking document's own git work tree, as on GitHub, and a `?query` on
+a local link or image is ignored.
 
 The loopback port is open to every user and process on the machine, so the
 server trusts none of them for being local. When it starts it writes a random
