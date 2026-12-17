@@ -375,6 +375,42 @@ fn the_token_file_is_private_and_goes_with_the_server() {
 }
 
 #[test]
+fn the_token_file_outlives_the_listener_on_shutdown() {
+    let mut server = Server::start();
+    let path = server.token_path();
+    assert_eq!(server.request("POST", "/shutdown", &[], None).status, 200);
+    // Whenever the token file is found gone, the port must already be closed:
+    // a server still answering without its token reads as an impostor.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(server.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        if !path.exists() {
+            assert!(
+                TcpStream::connect(("127.0.0.1", server.port)).is_err(),
+                "the server still listens after removing its token file"
+            );
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let status = server.child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    assert!(!path.exists(), "a stopped server leaves no token behind");
+}
+
+#[test]
+fn a_termination_signal_removes_the_token_file() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut server = Server::start();
+        let path = server.token_path();
+        let pid = libc::pid_t::try_from(server.child.id()).unwrap();
+        // SAFETY: kill only sends a signal to the child this test started.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let status = server.child.wait().unwrap();
+        assert!(status.success(), "signal {signal}: {status:?}");
+        assert!(!path.exists(), "signal {signal} left the token behind");
+    }
+}
+
+#[test]
 fn other_local_processes_get_nothing() {
     let server = Server::start();
     let (_dir, root) = workdir();
