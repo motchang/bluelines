@@ -46,9 +46,8 @@ pub enum Mode {
 /// the old way of driving the preview, cannot turn into a preview of a file
 /// called `snapshot` that someone left in the cwd. `./snapshot` names the file.
 ///
-/// The suffix is judged by the server's own rule, so a name the CLI lets
-/// through is one the server accepts: a dotfile such as `.md` has no
-/// extension and is not markdown.
+/// For a bare name the suffix is judged by the server's own rule, so the two
+/// agree: a dotfile such as `.md` has no extension and is not markdown.
 pub fn is_markdown_spelling(arg: &OsStr) -> bool {
     arg.as_bytes().contains(&b'/') || crate::render::is_markdown(Path::new(arg))
 }
@@ -198,6 +197,14 @@ fn term_needs_file() -> Failure {
     Failure::new("--term needs a file: 'blueline --term <file.md>'")
 }
 
+/// A dotfile whose whole name is a markdown suffix, such as `.md`. It has no
+/// extension, so neither a `./` prefix nor `--` would help: say so plainly.
+fn is_suffix_only_dotfile(arg: &OsStr) -> bool {
+    let mut probe = OsString::from("x");
+    probe.push(arg);
+    arg.as_bytes().first() == Some(&b'.') && crate::render::is_markdown(Path::new(&probe))
+}
+
 /// A markdown path is the only thing taken as a file. Write `./snapshot` to
 /// mean the file, and `blueline -- snapshot` to mean the command.
 fn check_file_spelling(arg: &OsStr) -> Result<(), Failure> {
@@ -206,6 +213,12 @@ fn check_file_spelling(arg: &OsStr) -> Result<(), Failure> {
     }
     if starts_with_dash(arg) {
         return Err(Failure::usage(format!("unknown option: {}", show(arg))));
+    }
+    if is_suffix_only_dotfile(arg) {
+        return Err(Failure::new(format!(
+            "'{}' is a dotfile with no extension, so it is not a markdown file - rename it, e.g. to notes.md",
+            show(arg)
+        )));
     }
     Err(Failure::new(format!(
         "'{0}' is not a markdown path - name a file with a .md suffix or a ./ prefix, or put a command for the preview after --: 'blueline -- {0}'",
@@ -281,8 +294,11 @@ mod tests {
         for name in [".md", ".MD", ".markdown", ".Mdown"] {
             assert!(!is_markdown_spelling(OsStr::new(name)), "{name}");
             assert!(!crate::render::is_markdown(Path::new(name)), "{name}");
-            let msg = message(parse_strs(&[name]));
-            assert!(msg.contains("is not a markdown path"), "{msg}");
+            for args in [&[name][..], &["--term", name]] {
+                let msg = message(parse_strs(args));
+                assert!(msg.contains("is a dotfile with no extension"), "{msg}");
+                assert!(!msg.contains("./ prefix"), "{msg}");
+            }
         }
         assert!(is_markdown_spelling(OsStr::new("..md")));
         assert!(is_markdown_spelling(OsStr::new(".notes.md")));
