@@ -23,8 +23,8 @@ pub fn is_markdown(path: &Path) -> bool {
     path.extension().is_some_and(is_markdown_extension)
 }
 
-/// The shared suffix rule, for CLI spellings and paths the renderer sees.
-pub(crate) fn is_markdown_extension(ext: &std::ffi::OsStr) -> bool {
+/// The suffix rule itself, compared case-insensitively.
+fn is_markdown_extension(ext: &std::ffi::OsStr) -> bool {
     ext.to_str().is_some_and(|ext| {
         MARKDOWN_EXTENSIONS
             .iter()

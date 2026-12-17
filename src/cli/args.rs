@@ -8,6 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use super::Failure;
 
@@ -44,12 +45,11 @@ pub enum Mode {
 /// the spelling and not on whether the path exists, so that `blueline snapshot`,
 /// the old way of driving the preview, cannot turn into a preview of a file
 /// called `snapshot` that someone left in the cwd. `./snapshot` names the file.
+///
+/// For a bare name the suffix is judged by the server's own rule, so the two
+/// agree: a dotfile such as `.md` has no extension and is not markdown.
 pub fn is_markdown_spelling(arg: &OsStr) -> bool {
-    let bytes = arg.as_bytes();
-    bytes.contains(&b'/')
-        || bytes.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
-            crate::render::is_markdown_extension(OsStr::from_bytes(&bytes[dot + 1..]))
-        })
+    arg.as_bytes().contains(&b'/') || crate::render::is_markdown(Path::new(arg))
 }
 
 fn starts_with_dash(arg: &OsStr) -> bool {
@@ -197,6 +197,14 @@ fn term_needs_file() -> Failure {
     Failure::new("--term needs a file: 'blueline --term <file.md>'")
 }
 
+/// A dotfile whose whole name is a markdown suffix, such as `.md`. It has no
+/// extension, so neither a `./` prefix nor `--` would help: say so plainly.
+fn is_suffix_only_dotfile(arg: &OsStr) -> bool {
+    let mut probe = OsString::from("x");
+    probe.push(arg);
+    arg.as_bytes().first() == Some(&b'.') && crate::render::is_markdown(Path::new(&probe))
+}
+
 /// A markdown path is the only thing taken as a file. Write `./snapshot` to
 /// mean the file, and `blueline -- snapshot` to mean the command.
 fn check_file_spelling(arg: &OsStr) -> Result<(), Failure> {
@@ -205,6 +213,12 @@ fn check_file_spelling(arg: &OsStr) -> Result<(), Failure> {
     }
     if starts_with_dash(arg) {
         return Err(Failure::usage(format!("unknown option: {}", show(arg))));
+    }
+    if is_suffix_only_dotfile(arg) {
+        return Err(Failure::new(format!(
+            "'{}' is a dotfile with no extension, so it is not a markdown file - rename it, e.g. to notes.md",
+            show(arg)
+        )));
     }
     Err(Failure::new(format!(
         "'{0}' is not a markdown path - name a file with a .md suffix or a ./ prefix, or put a command for the preview after --: 'blueline -- {0}'",
@@ -273,6 +287,22 @@ mod tests {
         }
         assert!(is_markdown_spelling(OsStr::from_bytes(b"draft-\xff.MD")));
         assert!(!is_markdown_spelling(OsStr::new("README.MD.bak")));
+    }
+
+    #[test]
+    fn a_dotfile_named_like_a_suffix_is_not_markdown() {
+        for name in [".md", ".MD", ".markdown", ".Mdown"] {
+            assert!(!is_markdown_spelling(OsStr::new(name)), "{name}");
+            assert!(!crate::render::is_markdown(Path::new(name)), "{name}");
+            for args in [&[name][..], &["--term", name]] {
+                let msg = message(parse_strs(args));
+                assert!(msg.contains("is a dotfile with no extension"), "{msg}");
+                assert!(!msg.contains("./ prefix"), "{msg}");
+            }
+        }
+        assert!(is_markdown_spelling(OsStr::new("..md")));
+        assert!(is_markdown_spelling(OsStr::new(".notes.md")));
+        assert!(is_markdown_spelling(OsStr::new("./.md")));
     }
 
     #[test]
