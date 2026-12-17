@@ -46,7 +46,7 @@ use futures_util::Stream;
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -85,6 +85,11 @@ const TICKETS_KEPT: usize = 32;
 /// to notice that a page has gone away, and `/viewers` counts on noticing.
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 
+/// How long the server keeps listening after `/shutdown`, so that its answer
+/// gets written. It keeps its token file meanwhile: whoever checks on it in
+/// that time finds it still proving itself, not a blueline that lost its token.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
+
 /// Runs the server in the foreground until it is shut down.
 pub fn run(args: &ServeArgs) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -97,7 +102,11 @@ pub fn run(args: &ServeArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(serve(args.port))
+    let code = runtime.block_on(serve(args.port));
+    // Reload streams and other open connections are dropped, not waited for:
+    // they never end on their own.
+    runtime.shutdown_background();
+    code
 }
 
 async fn serve(port: u16) -> ExitCode {
@@ -118,6 +127,9 @@ async fn serve(port: u16) -> ExitCode {
         }
     };
     ignore_hangup();
+    // Before the token is written, so that no signal can end the server
+    // between writing it and being ready to remove it.
+    let terminated = termination();
 
     // Written once the port is ours, so a server that lost the race for it
     // never overwrites the token of the one that won.
@@ -127,9 +139,18 @@ async fn serve(port: u16) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let state = Shared::new(port, token.clone());
-    let app = Router::new().fallback(handle).with_state(state);
+    let requested = state.lock().stop.clone();
+    let app = Router::new().fallback(handle).with_state(state.clone());
     println!("blueline-server listening on http://127.0.0.1:{port}");
-    let served = axum::serve(listener, app).await;
+    let served = tokio::select! {
+        served = axum::serve(listener, app).into_future() => served,
+        () = stopped(&requested, terminated) => Ok(()),
+    };
+    // The listener went with the serve future, so no new connection reaches
+    // this server. One accepted just before can still be answered; it is told
+    // the server is stopping, which a CLI takes as a cue to wait for the port
+    // to come free rather than to judge the server by its token file.
+    state.lock().stopping = true;
     auth::remove_token(port, &token);
     if let Err(error) = served {
         eprintln!("blueline-server: {error}");
@@ -151,6 +172,69 @@ fn ignore_hangup() {
             }
             Err(error) => eprintln!("blueline-server: cannot handle SIGHUP: {error}"),
         }
+    }
+}
+
+/// Waits for a reason to stop: `/shutdown`, which first gets its grace, or a
+/// termination signal.
+async fn stopped(requested: &Notify, terminated: impl Future<Output = &'static str>) {
+    tokio::select! {
+        () = requested.notified() => tokio::time::sleep(SHUTDOWN_GRACE).await,
+        signal = terminated => eprintln!("blueline-server: shutting down on {signal}"),
+    }
+}
+
+/// Resolves with the signal's name on SIGINT or SIGTERM. The handlers are in
+/// place once this returns, before the future is first polled.
+#[cfg(unix)]
+fn termination() -> impl Future<Output = &'static str> {
+    use tokio::signal::unix::SignalKind;
+    let interrupt = listen_for(SignalKind::interrupt(), "SIGINT");
+    let terminate = listen_for(SignalKind::terminate(), "SIGTERM");
+    async move {
+        tokio::select! {
+            name = received(interrupt) => name,
+            name = received(terminate) => name,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn termination() -> impl Future<Output = &'static str> {
+    async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => "Ctrl-C",
+            Err(error) => {
+                eprintln!("blueline-server: cannot handle Ctrl-C: {error}");
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn listen_for(
+    kind: tokio::signal::unix::SignalKind,
+    name: &'static str,
+) -> Option<(tokio::signal::unix::Signal, &'static str)> {
+    match tokio::signal::unix::signal(kind) {
+        Ok(signal) => Some((signal, name)),
+        Err(error) => {
+            eprintln!("blueline-server: cannot handle {name}: {error}");
+            None
+        }
+    }
+}
+
+/// Resolves when the signal arrives; never, for one that could not be handled.
+#[cfg(unix)]
+async fn received(signal: Option<(tokio::signal::unix::Signal, &'static str)>) -> &'static str {
+    match signal {
+        Some((mut signal, name)) => {
+            signal.recv().await;
+            name
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -216,6 +300,11 @@ impl Drop for Watch {
 
 struct Inner {
     port: u16,
+    /// Told by `/shutdown`. The serve loop stops on it and removes the token
+    /// file only once the listener is closed.
+    stop: Arc<Notify>,
+    /// Set once the server has been asked to stop; `/health` says so.
+    stopping: bool,
     /// The tooling routes' bearer token, also in this user's token file.
     token: String,
     /// The key a browser gets for redeeming a ticket, which lets it read
@@ -289,6 +378,8 @@ impl Shared {
             last_registered: None,
             channels: HashMap::new(),
             next_client: 0,
+            stop: Arc::new(Notify::new()),
+            stopping: false,
         })))
     }
 
@@ -830,6 +921,9 @@ fn health(state: &Shared, headers: &HeaderMap) -> Response {
     if let Some(challenge) = challenge {
         body["proof"] = json!(auth::proof(&state.lock().token, challenge));
     }
+    if state.lock().stopping {
+        body["stopping"] = json!(true);
+    }
     if state.has_token(headers) {
         let inner = state.lock();
         body["file"] = path_json(inner.last_opened.as_deref());
@@ -883,19 +977,16 @@ async fn open(state: &Shared, request: Request) -> Response {
     )
 }
 
-/// Answers, then exits. A graceful shutdown would wait for the reload streams,
-/// which never end on their own.
+/// Answers, and has the serve loop stop once the answer has had time to go
+/// out. A graceful shutdown would wait for the reload streams, which never end
+/// on their own.
 fn shutdown(state: &Shared) -> Response {
     eprintln!("blueline-server: shutting down on request");
-    let (port, token) = {
-        let inner = state.lock();
-        (inner.port, inner.token.clone())
-    };
-    auth::remove_token(port, &token);
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        std::process::exit(0);
-    });
+    let mut inner = state.lock();
+    inner.stopping = true;
+    // A permit is kept if the loop is not waiting yet, so no request is lost.
+    inner.stop.notify_one();
+    drop(inner);
     json_response(StatusCode::OK, json!({ "ok": true }))
 }
 
