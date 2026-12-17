@@ -8,6 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use super::Failure;
 
@@ -44,12 +45,12 @@ pub enum Mode {
 /// the spelling and not on whether the path exists, so that `blueline snapshot`,
 /// the old way of driving the preview, cannot turn into a preview of a file
 /// called `snapshot` that someone left in the cwd. `./snapshot` names the file.
+///
+/// The suffix is judged by the server's own rule, so a name the CLI lets
+/// through is one the server accepts: a dotfile such as `.md` has no
+/// extension and is not markdown.
 pub fn is_markdown_spelling(arg: &OsStr) -> bool {
-    let bytes = arg.as_bytes();
-    bytes.contains(&b'/')
-        || bytes.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
-            crate::render::is_markdown_extension(OsStr::from_bytes(&bytes[dot + 1..]))
-        })
+    arg.as_bytes().contains(&b'/') || crate::render::is_markdown(Path::new(arg))
 }
 
 fn starts_with_dash(arg: &OsStr) -> bool {
@@ -273,6 +274,19 @@ mod tests {
         }
         assert!(is_markdown_spelling(OsStr::from_bytes(b"draft-\xff.MD")));
         assert!(!is_markdown_spelling(OsStr::new("README.MD.bak")));
+    }
+
+    #[test]
+    fn a_dotfile_named_like_a_suffix_is_not_markdown() {
+        for name in [".md", ".MD", ".markdown", ".Mdown"] {
+            assert!(!is_markdown_spelling(OsStr::new(name)), "{name}");
+            assert!(!crate::render::is_markdown(Path::new(name)), "{name}");
+            let msg = message(parse_strs(&[name]));
+            assert!(msg.contains("is not a markdown path"), "{msg}");
+        }
+        assert!(is_markdown_spelling(OsStr::new("..md")));
+        assert!(is_markdown_spelling(OsStr::new(".notes.md")));
+        assert!(is_markdown_spelling(OsStr::new("./.md")));
     }
 
     #[test]
