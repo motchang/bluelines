@@ -714,6 +714,73 @@ fn a_linked_document_keeps_the_root_it_was_reached_under() {
 }
 
 #[test]
+fn a_link_does_not_widen_the_root_of_a_file_opened_before() {
+    let server = Server::start();
+    let (_dir, top) = workdir();
+    let notes = top.join("notes");
+    std::fs::create_dir_all(notes.join("sub")).unwrap();
+    let index = notes.join("index.md");
+    let page = notes.join("sub/page.md");
+    let other = notes.join("other.md");
+    write(&index, "[page](sub/page.md)");
+    write(&page, "[other](../other.md)");
+    write(&other, "other");
+    // Opened on its own first, the page's root is its own directory.
+    server.open(&page, Some(false));
+    server.open(&index, Some(false));
+    server.get(&format!("/?file={}", query(&index)));
+
+    let body = server.get(&format!("/?file={}", query(&page))).body;
+    assert!(!body.contains(&query(&other)));
+    assert_eq!(server.get(&format!("/?file={}", query(&other))).status, 404);
+}
+
+#[test]
+fn a_linked_file_repointed_outside_the_root_is_not_served() {
+    let server = Server::start();
+    let (_dir, top) = workdir();
+    let repo = top.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let doc = repo.join("doc.md");
+    let linked = repo.join("linked.md");
+    let picture = repo.join("pic.png");
+    let secret = top.join("secret.md");
+    let private = top.join("private.png");
+    write(&doc, "[linked](linked.md) ![pic](pic.png)");
+    write(&linked, "linked");
+    write(&picture, "png");
+    write(&secret, "secret");
+    write(&private, "private");
+    server.open(&doc, Some(false));
+    server.get(&format!("/?file={}", query(&doc)));
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&linked))).status,
+        200
+    );
+    assert_eq!(
+        server
+            .get(&format!("/image?file={}", query(&picture)))
+            .status,
+        200
+    );
+
+    std::fs::remove_file(&linked).unwrap();
+    std::fs::remove_file(&picture).unwrap();
+    std::os::unix::fs::symlink(&secret, &linked).unwrap();
+    std::os::unix::fs::symlink(&private, &picture).unwrap();
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&linked))).status,
+        404
+    );
+    assert_eq!(
+        server
+            .get(&format!("/image?file={}", query(&picture)))
+            .status,
+        404
+    );
+}
+
+#[test]
 fn bare_root_shows_the_current_file() {
     let server = Server::start();
     let page = server.get("/");

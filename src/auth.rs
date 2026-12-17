@@ -92,7 +92,7 @@ fn well_formed(token: &str) -> bool {
 // ---------------------------------------------------------------------------
 // The token file
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
