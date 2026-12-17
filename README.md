@@ -15,7 +15,7 @@ mermaid renders too, and saving the file reloads the page.
 
 Markdown, syntax highlighting, GitHub alerts and the table of contents are
 rendered by the server; only mermaid, which needs a DOM, is drawn in the
-browser. `.md`, `.markdown` and `.mdown` all count as markdown.
+browser. `.md`, `.markdown` and `.mdown` all count as markdown, regardless of extension case.
 
 ## Install
 

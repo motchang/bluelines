@@ -380,6 +380,39 @@ fn another_tmpdir_finds_the_same_server() {
 }
 
 #[test]
+fn uppercase_markdown_names_reach_preview_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_blueline"))
+            .env_clear()
+            .current_dir(directory.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let name = "README.MD";
+    assert_eq!(invoke(&[name]), "blueline: no such file: README.MD\n");
+    let msg = invoke(&["--term", name]);
+    assert!(msg.contains("outside a herdr session"), "{msg}");
+}
+
+#[test]
+fn surplus_browser_argument_points_to_browser_usage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_blueline"))
+        .env_clear()
+        .args(["--browser", "a.md", "b.md"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "blueline: unexpected argument after the file: b.md - flags go first ('blueline --browser <file.md>')\n"
+    );
+}
+
+#[test]
 fn reports_what_cannot_be_previewed() {
     let env = Env::new(false);
     let err = env.fails(&["--browser"]);

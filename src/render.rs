@@ -20,13 +20,16 @@ const MARKDOWN_EXTENSIONS: [&str; 3] = ["md", "markdown", "mdown"];
 
 /// Whether a path names a markdown file, judged by its suffix alone.
 pub fn is_markdown(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            MARKDOWN_EXTENSIONS
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
+    path.extension().is_some_and(is_markdown_extension)
+}
+
+/// The shared suffix rule, for CLI spellings and paths the renderer sees.
+pub(crate) fn is_markdown_extension(ext: &std::ffi::OsStr) -> bool {
+    ext.to_str().is_some_and(|ext| {
+        MARKDOWN_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
 }
 
 /// What kind of reference a URL handed to `rewrite` came from.

@@ -46,10 +46,10 @@ pub enum Mode {
 /// called `snapshot` that someone left in the cwd. `./snapshot` names the file.
 pub fn is_markdown_spelling(arg: &OsStr) -> bool {
     let bytes = arg.as_bytes();
-    [b".md".as_slice(), b".markdown", b".mdown"]
-        .iter()
-        .any(|suffix| bytes.ends_with(suffix))
-        || bytes.contains(&b'/')
+    bytes.contains(&b'/')
+        || bytes.iter().rposition(|&b| b == b'.').is_some_and(|dot| {
+            crate::render::is_markdown_extension(OsStr::from_bytes(&bytes[dot + 1..]))
+        })
 }
 
 fn starts_with_dash(arg: &OsStr) -> bool {
@@ -111,14 +111,13 @@ fn parse_bare_flag(flag: &OsString, rest: &[OsString]) -> Result<Mode, Failure> 
     })
 }
 
-/// `--reset [file]` and `--browser [file]`. The form a stray argument is
-/// pointed at is the one the sh implementation named for each flag.
+/// Optional previews. Usage errors name the flag the caller used.
 fn parse_optional_file_flag(flag: &OsString, rest: &[OsString]) -> Result<Mode, Failure> {
     if flag == "--reset" {
         let file = optional_file_arg(rest, "blueline --reset <file.md>")?;
         Ok(Mode::Reset { file })
     } else {
-        let file = optional_file_arg(rest, "blueline --term <file.md>")?;
+        let file = optional_file_arg(rest, "blueline --browser <file.md>")?;
         Ok(Mode::Browser { file })
     }
 }
@@ -255,6 +254,28 @@ mod tests {
     }
 
     #[test]
+    fn markdown_suffixes_are_ascii_case_insensitive() {
+        for name in ["README.MD", "Notes.Markdown", "--Draft.MDOWN"] {
+            assert_eq!(
+                parse_strs(&[name]).unwrap(),
+                Mode::Preview {
+                    file: os(name),
+                    term: false
+                }
+            );
+            assert_eq!(
+                parse_strs(&["--term", name]).unwrap(),
+                Mode::Preview {
+                    file: os(name),
+                    term: true
+                }
+            );
+        }
+        assert!(is_markdown_spelling(OsStr::from_bytes(b"draft-\xff.MD")));
+        assert!(!is_markdown_spelling(OsStr::new("README.MD.bak")));
+    }
+
+    #[test]
     fn a_dashed_markdown_name_is_still_a_file() {
         assert_eq!(
             parse_strs(&["--term.md"]).unwrap(),
@@ -297,6 +318,11 @@ mod tests {
         );
         let msg = message(parse_strs(&["--reset", "a.md", "b.md"]));
         assert!(msg.contains("('blueline --reset <file.md>')"), "{msg}");
+        let msg = message(parse_strs(&["--browser", "a.md", "b.md"]));
+        assert_eq!(
+            msg,
+            "unexpected argument after the file: b.md - flags go first ('blueline --browser <file.md>')"
+        );
         let msg = message(parse_strs(&["--term", "a.md", "b.md"]));
         assert!(msg.contains("after the file: b.md"), "{msg}");
         assert!(parse_strs(&["--stop", "x"]).is_err());
