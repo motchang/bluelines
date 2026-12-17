@@ -31,6 +31,8 @@ pub struct Health {
     pub file: Option<String>,
     /// The most recent `/open` of any kind.
     pub recent: Option<String>,
+    /// The server has been asked to stop and is about to let the port go.
+    stopping: bool,
     identity: Option<Identity>,
 }
 
@@ -91,6 +93,7 @@ impl Health {
         Health {
             file: non_empty_string(map.get("file")),
             recent: non_empty_string(map.get("recent")),
+            stopping: map.get("stopping").and_then(Value::as_bool) == Some(true),
             identity,
         }
     }
@@ -262,10 +265,16 @@ impl Server {
         if !reply.success() {
             return Holder::Unknown;
         }
+        let health = Health::parse(&reply.body);
+        // A server on its way out may already have removed its token file, and
+        // would take any work handed to it down with it. Only an actual free
+        // port counts, so saying this buys a process nothing.
+        if health.stopping && self.wait_until_free() {
+            return Holder::Nobody;
+        }
         let token = auth::read_token(self.port);
         let own_exe = std::env::current_exe().ok();
-        let holder =
-            Health::parse(&reply.body).holder(own_exe.as_deref(), token.as_deref(), &challenge);
+        let holder = health.holder(own_exe.as_deref(), token.as_deref(), &challenge);
         if matches!(holder, Holder::Ours | Holder::OtherBlueline) {
             self.trusted.replace(token);
         }
@@ -380,23 +389,36 @@ impl Server {
             .post("/shutdown", "{}", Duration::from_secs(2))
             .is_some_and(|r| r.success());
         self.trusted.replace(None);
+        // No answer from a port that has meanwhile come free: another run
+        // stopped the server first.
+        if !asked && !self.answers(Duration::from_millis(500)) {
+            return Ok(());
+        }
         if !asked {
             return Err(Failure::new(format!(
                 "the server on port {port} would not stop - it may be a blueline that keeps its token somewhere else (an older version, or one started with another XDG_RUNTIME_DIR), or a process passing itself off as one; stop it by hand (`lsof -nP -iTCP:{port} -sTCP:LISTEN` shows its pid), or set BLUELINE_PORT to another port",
                 port = self.port
             )));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if !self.answers(Duration::from_millis(500)) {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(200));
+        if self.wait_until_free() {
+            return Ok(());
         }
         Err(Failure::new(format!(
             "the server on {} did not stop",
             self.port
         )))
+    }
+
+    /// Waits a few seconds for the port to stop answering; whether it did.
+    fn wait_until_free(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !self.answers(Duration::from_millis(500)) {
+                return true;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        false
     }
 
     /// Stops whatever blueline holds the port. Ok(false) when there was none.
@@ -731,6 +753,13 @@ mod tests {
         let h = Health::parse("<html>");
         assert!(h.file.is_none());
         assert_eq!(h.holder(None, None, "c"), Holder::Unknown);
+    }
+
+    #[test]
+    fn health_reads_stopping_only_when_true() {
+        assert!(Health::parse(r#"{"server":"blueline","stopping":true}"#).stopping);
+        assert!(!Health::parse(r#"{"server":"blueline","stopping":"yes"}"#).stopping);
+        assert!(!Health::parse(r#"{"server":"blueline"}"#).stopping);
     }
 
     #[test]

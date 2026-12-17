@@ -378,6 +378,7 @@ fn the_token_file_is_private_and_goes_with_the_server() {
 fn the_token_file_outlives_the_listener_on_shutdown() {
     let mut server = Server::start();
     let path = server.token_path();
+    assert!(server.get("/health").json().get("stopping").is_none());
     assert_eq!(server.request("POST", "/shutdown", &[], None).status, 200);
     // Whenever the token file is found gone, the port must already be closed:
     // a server still answering without its token reads as an impostor.
@@ -394,6 +395,24 @@ fn the_token_file_outlives_the_listener_on_shutdown() {
     let status = server.child.wait().unwrap();
     assert!(status.success(), "{status:?}");
     assert!(!path.exists(), "a stopped server leaves no token behind");
+}
+
+#[test]
+fn health_says_when_the_server_is_stopping() {
+    let server = Server::start();
+    // A connection made before the shutdown, so that its request is answered
+    // whenever it is sent, even after the listener has closed.
+    let mut early = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    assert_eq!(server.request("POST", "/shutdown", &[], None).status, 200);
+    write!(
+        early,
+        "GET /health HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r\n",
+        server.host()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    early.read_to_string(&mut reply).unwrap();
+    assert!(reply.contains(r#""stopping":true"#), "{reply}");
 }
 
 #[test]

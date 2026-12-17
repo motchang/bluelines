@@ -140,14 +140,17 @@ async fn serve(port: u16) -> ExitCode {
     }
     let state = Shared::new(port, token.clone());
     let requested = state.lock().stop.clone();
-    let app = Router::new().fallback(handle).with_state(state);
+    let app = Router::new().fallback(handle).with_state(state.clone());
     println!("blueline-server listening on http://127.0.0.1:{port}");
     let served = tokio::select! {
         served = axum::serve(listener, app).into_future() => served,
         () = stopped(&requested, terminated) => Ok(()),
     };
-    // The listener went with the serve future, so nothing can reach this
-    // server any more and find it without its token file.
+    // The listener went with the serve future, so no new connection reaches
+    // this server. One accepted just before can still be answered; it is told
+    // the server is stopping, which a CLI takes as a cue to wait for the port
+    // to come free rather than to judge the server by its token file.
+    state.lock().stopping = true;
     auth::remove_token(port, &token);
     if let Err(error) = served {
         eprintln!("blueline-server: {error}");
@@ -300,6 +303,8 @@ struct Inner {
     /// Told by `/shutdown`. The serve loop stops on it and removes the token
     /// file only once the listener is closed.
     stop: Arc<Notify>,
+    /// Set once the server has been asked to stop; `/health` says so.
+    stopping: bool,
     /// The tooling routes' bearer token, also in this user's token file.
     token: String,
     /// The key a browser gets for redeeming a ticket, which lets it read
@@ -374,6 +379,7 @@ impl Shared {
             channels: HashMap::new(),
             next_client: 0,
             stop: Arc::new(Notify::new()),
+            stopping: false,
         })))
     }
 
@@ -915,6 +921,9 @@ fn health(state: &Shared, headers: &HeaderMap) -> Response {
     if let Some(challenge) = challenge {
         body["proof"] = json!(auth::proof(&state.lock().token, challenge));
     }
+    if state.lock().stopping {
+        body["stopping"] = json!(true);
+    }
     if state.has_token(headers) {
         let inner = state.lock();
         body["file"] = path_json(inner.last_opened.as_deref());
@@ -973,8 +982,11 @@ async fn open(state: &Shared, request: Request) -> Response {
 /// on their own.
 fn shutdown(state: &Shared) -> Response {
     eprintln!("blueline-server: shutting down on request");
+    let mut inner = state.lock();
+    inner.stopping = true;
     // A permit is kept if the loop is not waiting yet, so no request is lost.
-    state.lock().stop.notify_one();
+    inner.stop.notify_one();
+    drop(inner);
     json_response(StatusCode::OK, json!({ "ok": true }))
 }
 
