@@ -641,6 +641,79 @@ fn relative_links_and_images_are_served_through_the_document() {
 }
 
 #[test]
+fn links_cannot_reach_files_outside_the_link_root() {
+    let server = Server::start();
+    let (_dir, top) = workdir();
+    let repo = top.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let doc = repo.join("docs/doc.md");
+    let readme = repo.join("README.md");
+    let secret = top.join("secret.md");
+    let picture = top.join("pic.png");
+    write(
+        &doc,
+        &format!(
+            "[up](../README.md) [abs]({}) [out](../../secret.md) \
+             [rooted](/../secret.md) ![pic](/../pic.png)\n",
+            secret.display()
+        ),
+    );
+    write(&readme, "# readme");
+    write(&secret, "secret");
+    write(&picture, "png");
+    server.open(&doc, Some(false));
+
+    let page = server.get(&format!("/?file={}", query(&doc)));
+    assert!(
+        page.body
+            .contains(&format!("href=\"/?file={}", query(&readme)))
+    );
+    assert!(!page.body.contains(&query(&secret)));
+    assert!(!page.body.contains(&query(&picture)));
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&readme))).status,
+        200
+    );
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&secret))).status,
+        404
+    );
+    assert_eq!(
+        server
+            .get(&format!("/image?file={}", query(&picture)))
+            .status,
+        404
+    );
+}
+
+#[test]
+fn a_linked_document_keeps_the_root_it_was_reached_under() {
+    let server = Server::start();
+    let (_dir, top) = workdir();
+    let notes = top.join("notes");
+    std::fs::create_dir_all(notes.join("sub")).unwrap();
+    let index = notes.join("index.md");
+    let page = notes.join("sub/page.md");
+    let secret = top.join("secret.md");
+    write(&index, "[page](sub/page.md)");
+    write(&page, "[back](../index.md) [out](../../secret.md)");
+    write(&secret, "secret");
+    server.open(&index, Some(false));
+    server.get(&format!("/?file={}", query(&index)));
+
+    // Outside a git work tree the root is the opened file's directory, so the
+    // linked page can link back up to it but no further.
+    let body = server.get(&format!("/?file={}", query(&page))).body;
+    assert!(body.contains(&format!("href=\"/?file={}", query(&index))));
+    assert!(!body.contains(&query(&secret)));
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&secret))).status,
+        404
+    );
+}
+
+#[test]
 fn bare_root_shows_the_current_file() {
     let server = Server::start();
     let page = server.get("/");

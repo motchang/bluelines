@@ -10,8 +10,10 @@
 //!
 //! Only paths that have been registered are ever read. A path is registered by
 //! `POST /open`, which only local tooling can reach, or by being the target of a
-//! relative link inside a document that was already registered. Anything else
-//! answers 404, the same answer for a file that exists and one that does not.
+//! relative link inside a document that was already registered. A link only
+//! registers a file inside the link root of the document opened first: the git
+//! work tree it is in, or else its directory. Anything else answers 404, the
+//! same answer for a file that exists and one that does not.
 //!
 //! Nothing here trusts a request for coming from this machine: the loopback
 //! port is open to every local user and process. The tooling routes need the
@@ -221,9 +223,10 @@ struct Inner {
     /// Tickets `/ticket` handed out and nobody has redeemed yet.
     tickets: Vec<(String, Instant)>,
     /// Every path `/open` accepted or a registered document linked to; the only
-    /// paths `?file=` renders. It only grows: evicting would mean refusing a
-    /// path someone may still have a tab on.
-    registered: HashSet<PathBuf>,
+    /// paths `?file=` renders. Each maps to its link root, the directory its
+    /// relative links and images may reach. It only grows: evicting would mean
+    /// refusing a path someone may still have a tab on.
+    registered: HashMap<PathBuf, PathBuf>,
     /// Every image a rendered document pointed at, with its content type; the
     /// only files `/image` serves. Kept apart from `registered` so that an image
     /// reference cannot get a file rendered and a link cannot get one served raw.
@@ -247,7 +250,7 @@ impl Shared {
             token,
             view_key: auth::random_hex(32),
             tickets: Vec::new(),
-            registered: HashSet::new(),
+            registered: HashMap::new(),
             images: HashMap::new(),
             last_opened: None,
             last_registered: None,
@@ -385,8 +388,9 @@ impl Shared {
         if !file.is_file() {
             return Err(format!("no such file: {}", file.display()));
         }
+        let root = link_root(&file);
         let mut inner = self.lock();
-        inner.registered.insert(file.clone());
+        inner.registered.insert(file.clone(), root);
         inner.last_registered = Some(file.clone());
         if make_current {
             inner.last_opened = Some(file.clone());
@@ -404,10 +408,17 @@ impl Shared {
                 let file = resolve(&cwd(), Path::new(raw));
                 inner
                     .registered
-                    .contains(&file)
+                    .contains_key(&file)
                     .then(|| (Some(file.clone()), Some(file)))
             }
         }
+    }
+
+    /// The link root `file` was registered with. A file is registered before
+    /// anything renders it, so the fallback only covers a race with nothing.
+    fn root_for(&self, file: &Path) -> PathBuf {
+        let known = self.lock().registered.get(file).cloned();
+        known.unwrap_or_else(|| link_root(file))
     }
 
     /// A new single-use ticket. Unredeemed ones expire, and only the newest
@@ -979,11 +990,19 @@ async fn page(state: &Shared, query: &Query) -> Response {
     };
 
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut links = LinkRewriter::new(dir, surface, key);
+    let root = state.root_for(&file);
+    let mut links = LinkRewriter::new(dir, root.clone(), surface, key);
     let rendered = render::render(&source, &mut |kind, url| links.rewrite(kind, url));
     {
         let mut inner = state.lock();
-        inner.registered.extend(links.documents);
+        // A linked document keeps the root it was first reached under, so a
+        // link cannot widen the root of a file opened on its own.
+        for document in links.documents {
+            inner
+                .registered
+                .entry(document)
+                .or_insert_with(|| root.clone());
+        }
         inner.images.extend(links.images);
     }
     let toc = render_toc(&rendered.headings);
@@ -1091,6 +1110,11 @@ fn render_toc(headings: &[render::Heading]) -> String {
 /// rendering, so the renderer never runs under the state lock.
 struct LinkRewriter {
     dir: PathBuf,
+    /// The document's link root, which a path starting with `/` is taken from.
+    root: PathBuf,
+    /// `root` with symlinks resolved. Nothing that resolves outside it is
+    /// rewritten or registered.
+    real_root: PathBuf,
     surface: Surface,
     /// The view key, which every URL to this server has to carry.
     key: String,
@@ -1099,9 +1123,11 @@ struct LinkRewriter {
 }
 
 impl LinkRewriter {
-    fn new(dir: PathBuf, surface: Surface, key: String) -> Self {
+    fn new(dir: PathBuf, root: PathBuf, surface: Surface, key: String) -> Self {
         LinkRewriter {
             dir,
+            real_root: real_path(&root),
+            root,
             surface,
             key,
             documents: Vec::new(),
@@ -1116,12 +1142,12 @@ impl LinkRewriter {
         }
     }
 
-    /// A relative link to a markdown file next to the document becomes that
+    /// A relative link to a markdown file inside the link root becomes that
     /// file's preview URL, and the file is registered so the URL is served.
     /// Anything else is left as written. The surface rides along so a link
     /// followed inside a pane does not open a page that counts as a tab.
     fn link(&mut self, href: &str) -> Option<String> {
-        let (file, hash) = local_target(&self.dir, href)?;
+        let (file, hash) = self.local_target(href)?;
         if !render::is_markdown(&file) {
             return None;
         }
@@ -1134,10 +1160,10 @@ impl LinkRewriter {
         Some(format!("/?{params}{hash}"))
     }
 
-    /// A relative image next to the document becomes an `/image` URL. The
+    /// A relative image inside the link root becomes an `/image` URL. The
     /// fragment is kept for SVG, which can be addressed by view or element id.
     fn image(&mut self, src: &str) -> Option<String> {
-        let (file, hash) = local_target(&self.dir, src)?;
+        let (file, hash) = self.local_target(src)?;
         let content_type = image_type(&file)?;
         let params = form_urlencoded::Serializer::new(String::new())
             .append_pair("file", &file.to_string_lossy())
@@ -1145,6 +1171,31 @@ impl LinkRewriter {
             .finish();
         self.images.push((file, content_type));
         Some(format!("/image?{params}{hash}"))
+    }
+
+    /// The existing file a relative reference names, with its fragment, or
+    /// `None` when there is no local file in it. A reference to something that
+    /// does not exist is left alone, so the browser reports it broken in its
+    /// own way.
+    ///
+    /// A path that starts with `/` is taken from the link root, as GitHub takes
+    /// one from the repository's root. A file outside the root once symlinks
+    /// are resolved is not a local target: a document must not get any file on
+    /// the machine served by naming it.
+    fn local_target(&self, reference: &str) -> Option<(PathBuf, String)> {
+        let (path, hash) = split_reference(reference)?;
+        // A reference is a URL, so a space in a file name arrives as %20.
+        let decoded = percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .map_or_else(|_| path.to_owned(), |decoded| decoded.into_owned());
+        let file = match decoded.strip_prefix('/') {
+            Some(from_root) => resolve(&self.root, Path::new(from_root.trim_start_matches('/'))),
+            None => resolve(&self.dir, Path::new(&decoded)),
+        };
+        if !file.is_file() || !real_path(&file).starts_with(&self.real_root) {
+            return None;
+        }
+        Some((file, hash.to_owned()))
     }
 }
 
@@ -1177,27 +1228,27 @@ fn is_absolute_url(url: &str) -> bool {
     false
 }
 
-/// The existing file a relative reference names, with its fragment, or `None`
-/// when there is no local file in it. A reference to something that does not
-/// exist is left alone, so the browser reports it broken in its own way.
-fn local_target(dir: &Path, reference: &str) -> Option<(PathBuf, String)> {
+/// The directory a document's links and images may reach: the git work tree
+/// the document is in, or its own directory outside one. A worktree or a
+/// submodule has a `.git` file rather than a directory, and counts the same.
+fn link_root(file: &Path) -> PathBuf {
+    let dir = file.parent().unwrap_or(file);
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .unwrap_or(dir)
+        .to_path_buf()
+}
+
+/// A local reference split into its path and its `#fragment`, with any
+/// `?query` dropped, as a file has none; `None` when it names no path here.
+fn split_reference(reference: &str) -> Option<(&str, &str)> {
     let raw = reference.trim();
-    if raw.is_empty() || raw.starts_with('#') || is_absolute_url(raw) {
+    if is_absolute_url(raw) {
         return None;
     }
-    let (path, hash) = match raw.find('#') {
-        Some(at) => (&raw[..at], &raw[at..]),
-        None => (raw, ""),
-    };
-    if path.is_empty() {
-        return None;
-    }
-    // A reference is a URL, so a space in a file name arrives as %20.
-    let decoded = percent_encoding::percent_decode_str(path)
-        .decode_utf8()
-        .map_or_else(|_| path.to_owned(), |decoded| decoded.into_owned());
-    let file = resolve(dir, Path::new(&decoded));
-    file.is_file().then(|| (file, hash.to_owned()))
+    let (rest, hash) = raw.split_at(raw.find('#').unwrap_or(raw.len()));
+    let path = rest.split('?').next().unwrap_or_default();
+    (!path.is_empty()).then_some((path, hash))
 }
 
 struct Shell<'a> {
@@ -1364,7 +1415,8 @@ mod tests {
         std::fs::write(root.join("notes.txt"), "x").unwrap();
         std::fs::write(root.join("data.bin"), "x").unwrap();
 
-        let mut links = LinkRewriter::new(root.clone(), Surface::Pane, "k".to_owned());
+        let mut links =
+            LinkRewriter::new(root.clone(), root.clone(), Surface::Pane, "k".to_owned());
         let doc = root.join("other doc.md");
         let encoded: String =
             form_urlencoded::byte_serialize(doc.to_string_lossy().as_bytes()).collect();
@@ -1390,6 +1442,108 @@ mod tests {
         );
         assert_eq!(links.rewrite(Reference::Image, "data.bin"), None);
         assert_eq!(links.images, vec![(pic, "image/svg+xml")]);
+    }
+
+    #[test]
+    fn link_root_is_the_git_work_tree_or_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = real_path(dir.path());
+        let repo = top.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("docs/deep")).unwrap();
+        // A worktree or a submodule has a `.git` file.
+        std::fs::create_dir_all(top.join("worktree/docs")).unwrap();
+        std::fs::write(top.join("worktree/.git"), "gitdir: x").unwrap();
+        std::fs::create_dir_all(top.join("plain")).unwrap();
+
+        assert_eq!(link_root(&repo.join("docs/deep/a.md")), repo);
+        assert_eq!(link_root(&repo.join("README.md")), repo);
+        assert_eq!(
+            link_root(&top.join("worktree/docs/a.md")),
+            top.join("worktree")
+        );
+        assert_eq!(link_root(&top.join("plain/a.md")), top.join("plain"));
+    }
+
+    #[test]
+    fn links_and_images_stay_inside_the_link_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = real_path(dir.path());
+        let repo = top.join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(top.join("outside")).unwrap();
+        std::fs::write(repo.join("README.md"), "# x").unwrap();
+        std::fs::write(repo.join("docs/guide.md"), "# x").unwrap();
+        std::fs::write(repo.join("logo.png"), "x").unwrap();
+        std::fs::write(top.join("secret.md"), "# x").unwrap();
+        std::fs::write(top.join("outside/pic.png"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(top.join("outside"), repo.join("escape")).unwrap();
+
+        let mut links = LinkRewriter::new(
+            repo.join("docs"),
+            repo.clone(),
+            Surface::Tab,
+            "k".to_owned(),
+        );
+        // Inside the root, up and from `/` alike.
+        assert!(links.rewrite(Reference::Link, "../README.md").is_some());
+        assert!(links.rewrite(Reference::Link, "/docs/guide.md").is_some());
+        assert!(links.rewrite(Reference::Link, "//docs/guide.md").is_none());
+        assert!(links.rewrite(Reference::Image, "/logo.png").is_some());
+        assert_eq!(
+            links.documents,
+            vec![repo.join("README.md"), repo.join("docs/guide.md")]
+        );
+        assert_eq!(links.images, vec![(repo.join("logo.png"), "image/png")]);
+
+        // Outside it, by `..`, by an absolute path, or through a symlink.
+        let absolute = top.join("secret.md");
+        let refused = [
+            "../../secret.md".to_owned(),
+            "/../secret.md".to_owned(),
+            absolute.to_string_lossy().into_owned(),
+            "../escape/pic.png".to_owned(),
+        ];
+        for reference in &refused {
+            assert_eq!(
+                links.rewrite(Reference::Link, reference),
+                None,
+                "{reference}"
+            );
+            assert_eq!(
+                links.rewrite(Reference::Image, reference),
+                None,
+                "{reference}"
+            );
+        }
+        assert_eq!(links.documents.len(), 2);
+        assert_eq!(links.images.len(), 1);
+    }
+
+    #[test]
+    fn a_query_is_dropped_from_a_local_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_path(dir.path());
+        std::fs::write(root.join("guide.md"), "# x").unwrap();
+        std::fs::write(root.join("logo.png"), "x").unwrap();
+        let mut links = LinkRewriter::new(root.clone(), root.clone(), Surface::Tab, "k".to_owned());
+
+        let guide: String =
+            form_urlencoded::byte_serialize(root.join("guide.md").to_string_lossy().as_bytes())
+                .collect();
+        assert_eq!(
+            links.rewrite(Reference::Link, "guide.md?plain=1#usage"),
+            Some(format!("/?file={guide}&surface=tab&key=k#usage"))
+        );
+        let logo: String =
+            form_urlencoded::byte_serialize(root.join("logo.png").to_string_lossy().as_bytes())
+                .collect();
+        assert_eq!(
+            links.rewrite(Reference::Image, "logo.png?raw=true"),
+            Some(format!("/image?file={logo}&key=k"))
+        );
+        assert_eq!(links.rewrite(Reference::Link, "?tab=readme"), None);
     }
 
     #[test]
