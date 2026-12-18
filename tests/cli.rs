@@ -15,6 +15,11 @@ const OPENER: &str = r#"#!/bin/sh
 printf '%s\n' "$1" >> "$FAKE_DIR/opened"
 "#;
 
+/// A browser opener that always fails with exit status 1.
+const FAILING_OPENER: &str = r#"#!/bin/sh
+exit 1
+"#;
+
 /// terminal-browser. Each browser is a file `browsers/<key>` whose first line
 /// is `<herdr tab> <pane>` and whose other lines are `<tab id> <url>`. `open`
 /// refuses every option, as the real one does those it does not know, and
@@ -132,10 +137,12 @@ fn stand_ins() -> &'static Path {
     DIR.get_or_init(|| {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let openers = [("open", OPENER), ("xdg-open", OPENER)];
+        let failing_openers = [("open", FAILING_OPENER), ("xdg-open", FAILING_OPENER)];
         let herdr = [("terminal-browser", TERMINAL_BROWSER), ("herdr", HERDR)];
-        let sets: [(&str, &[(&str, &str)]); 3] = [
+        let sets: [(&str, &[(&str, &str)]); 4] = [
             ("none", &[]),
             ("plain", &openers),
+            ("failing", &failing_openers),
             ("herdr", &[openers.as_slice(), herdr.as_slice()].concat()),
         ];
         for (set, scripts) in sets {
@@ -454,6 +461,215 @@ fn refuses_without_an_opener() {
         err.contains("neither open nor xdg-open is on PATH"),
         "{err}"
     );
+    assert!(!err.contains("ticket="), "{err}");
+    assert!(!err.contains("http://"), "{err}");
+    // Refusing for lack of an opener should not leave a render server running.
+    assert_eq!(
+        env.ok(&["--stop"]),
+        format!("blueline: no server on {}\n", env.port)
+    );
+}
+
+#[test]
+fn opener_failure_does_not_print_live_ticket() {
+    let mut env = Env::new(false);
+    env.system_path = "";
+    env.bin = stand_ins().join("failing");
+    let file = env.markdown("a.md");
+    let err = env.fails(&[file.to_str().unwrap()]);
+    assert!(err.contains("could not open the preview for"), "{err}");
+    assert!(err.contains("exit status 1"), "{err}");
+    assert!(!err.contains("ticket="), "{err}");
+    assert!(!err.contains("http://"), "{err}");
+}
+
+/// An authenticated mock blueline server on `env`'s port: writes a matching
+/// token file under `env`'s `XDG_RUNTIME_DIR`, answers `/health` with valid
+/// HMAC proof for the `blueline` binary, responds to `/viewers`, `/open`,
+/// `/ticket`, and `/shutdown`, and records every request line it receives.
+fn mock_blueline(
+    env: &Env,
+    listener: TcpListener,
+    viewers: u64,
+    accept_open: bool,
+) -> std::sync::mpsc::Receiver<String> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use std::io::{BufRead, BufReader, Write};
+
+    let token = "a".repeat(64);
+    let uid = unsafe { libc::geteuid() };
+    let state_dir = env.dir.path().join(format!("blueline-{uid}"));
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let token_path = state_dir.join(format!("server-{}.token", env.port));
+    fs::write(&token_path, &token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut first = String::new();
+            let mut challenge = None;
+            let mut content_length: usize = 0;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut first).unwrap_or_default();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("x-blueline-challenge") {
+                        challenge = Some(val.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_length = val.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if content_length > 0 {
+                use std::io::Read;
+                let mut discard = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut discard);
+            }
+            let line = first.trim().to_owned();
+            let _ = seen.send(line.clone());
+
+            let (status, body, stop) = if line.starts_with("GET /health ") {
+                let mut obj = serde_json::json!({
+                    "ok": true,
+                    "server": "blueline",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "exe": env!("CARGO_BIN_EXE_blueline"),
+                });
+                if let Some(c) = challenge {
+                    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(token.as_bytes()).unwrap();
+                    mac.update(b"blueline health v1\n");
+                    mac.update(c.as_bytes());
+                    let proof: String = mac
+                        .finalize()
+                        .into_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    obj["proof"] = proof.into();
+                }
+                ("200 OK", obj.to_string(), false)
+            } else if line.starts_with("GET /viewers") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "ok": true, "count": viewers }).to_string(),
+                    false,
+                )
+            } else if line.starts_with("POST /open ") {
+                if accept_open {
+                    ("200 OK", r#"{"ok":true}"#.to_owned(), false)
+                } else {
+                    (
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"not a markdown file"}"#.to_owned(),
+                        false,
+                    )
+                }
+            } else if line.starts_with("POST /ticket ") {
+                (
+                    "200 OK",
+                    serde_json::json!({ "ok": true, "ticket": "b".repeat(64) }).to_string(),
+                    false,
+                )
+            } else if line.starts_with("POST /shutdown ") {
+                ("200 OK", r#"{"ok":true}"#.to_owned(), true)
+            } else {
+                ("404 Not Found", "not found".to_owned(), false)
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            if stop {
+                break;
+            }
+        }
+    });
+    requests
+}
+
+#[test]
+fn browser_preview_mints_ticket_only_when_opening_a_new_tab() {
+    // 1. No opener: refuses before touching the server at all.
+    {
+        let (mut env, listener) = Env::with_listener();
+        env.system_path = "";
+        env.bin = stand_ins().join("none");
+        let requests = mock_blueline(&env, listener, 0, true);
+        let file = env.markdown("a.md");
+        let err = env.fails(&[file.to_str().unwrap()]);
+        assert!(
+            err.contains("neither open nor xdg-open is on PATH"),
+            "{err}"
+        );
+        let seen: Vec<String> = requests.try_iter().collect();
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    // 2. /open rejects the file: never mints a ticket.
+    {
+        let (env, listener) = Env::with_listener();
+        let requests = mock_blueline(&env, listener, 0, false);
+        let text = env.path("notes.txt");
+        fs::write(&text, "plain").unwrap();
+        let err = env.fails(&["--browser", text.to_str().unwrap()]);
+        assert!(err.contains("would not take"), "{err}");
+        let seen: Vec<String> = requests.try_iter().collect();
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /open ")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.starts_with("POST /ticket ")),
+            "{seen:?}"
+        );
+        assert!(env.opened().is_empty());
+    }
+
+    // 3. File already open in a browser tab: reloads via /open and never mints a ticket.
+    {
+        let (env, listener) = Env::with_listener();
+        let requests = mock_blueline(&env, listener, 1, true);
+        let file = env.markdown("a.md");
+        let out = env.ok(&[file.to_str().unwrap()]);
+        assert!(out.contains("already open in a browser tab"), "{out}");
+        let seen: Vec<String> = requests.try_iter().collect();
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /open ")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.starts_with("POST /ticket ")),
+            "{seen:?}"
+        );
+        assert!(env.opened().is_empty());
+    }
+
+    // 4. Opening a new tab: registers via /open before minting /ticket.
+    {
+        let (env, listener) = Env::with_listener();
+        let requests = mock_blueline(&env, listener, 0, true);
+        let file = env.markdown("a.md");
+        env.ok(&[file.to_str().unwrap()]);
+        let seen: Vec<String> = requests.try_iter().collect();
+        let open_at = seen
+            .iter()
+            .position(|r| r.starts_with("POST /open "))
+            .unwrap();
+        let ticket_at = seen
+            .iter()
+            .position(|r| r.starts_with("POST /ticket "))
+            .unwrap();
+        assert!(open_at < ticket_at, "{seen:?}");
+        assert_eq!(env.opened(), vec![env.url(&file, "tab")]);
+    }
 }
 
 #[test]
