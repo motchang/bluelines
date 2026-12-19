@@ -195,7 +195,11 @@ impl Env {
     /// An `Env` whose port is held by the returned listener, for a test that
     /// plays the process already on the port.
     fn with_listener() -> (Env, TcpListener) {
-        let mut env = Env::new(false);
+        Self::with_listener_in(false)
+    }
+
+    fn with_listener_in(herdr: bool) -> (Env, TcpListener) {
+        let mut env = Env::new(herdr);
         let listener = free_port();
         env.port = listener.local_addr().unwrap().port();
         (env, listener)
@@ -877,6 +881,62 @@ fn foreign_server_returning_404_on_health_is_refused_and_not_stopped() {
         "{seen:?}"
     );
     assert!(env.opened().is_empty());
+}
+
+#[test]
+fn stop_leaves_terminal_browser_tabs_alone_when_port_is_not_blueline() {
+    // Foreign server (Holder::Unknown) on the port: its tab must stay open.
+    {
+        let (env, listener) = Env::with_listener_in(true);
+        let _requests = fake_server(listener, "404 Not Found", "not found".to_owned());
+        fs::create_dir_all(env.path("browsers")).unwrap();
+        let tab_state = format!("t1 p5\n1 http://127.0.0.1:{}/\n", env.port);
+        fs::write(env.path("browsers/dev"), &tab_state).unwrap();
+
+        let err = env.fails(&["--stop"]);
+        assert!(err.contains("does not say it is blueline"), "{err}");
+        assert!(err.contains("not stopping it"), "{err}");
+        assert_eq!(env.browsers(), vec![("dev".into(), tab_state)]);
+    }
+
+    // Unverified impostor refusing /shutdown: tabs must also stay open.
+    {
+        let (env, listener) = Env::with_listener_in(true);
+        let health = serde_json::json!({
+            "ok": true, "server": "blueline", "version": "9.9.9",
+            "exe": "/nope", "proof": "00",
+        })
+        .to_string();
+        let _requests = impostor(listener, health);
+        fs::create_dir_all(env.path("browsers")).unwrap();
+        let tab_state = format!("t1 p5\n1 http://127.0.0.1:{}/\n", env.port);
+        fs::write(env.path("browsers/dev"), &tab_state).unwrap();
+
+        let err = env.fails(&["--stop"]);
+        assert!(err.contains("would not stop"), "{err}");
+        assert_eq!(env.browsers(), vec![("dev".into(), tab_state)]);
+    }
+
+    // No server on the port (Holder::Nobody): a stale preview tab is still closed.
+    {
+        let env = Env::new(true);
+        fs::create_dir_all(env.path("browsers")).unwrap();
+        let tab_state = format!(
+            "t1 p5\n1 http://127.0.0.1:{}/?file=%2Fa.md&surface=pane\n",
+            env.port
+        );
+        fs::write(env.path("browsers/stale"), &tab_state).unwrap();
+
+        let out = env.ok(&["--stop"]);
+        assert_eq!(
+            out,
+            format!(
+                "blueline: no server on {} and closed this tab's preview\n",
+                env.port
+            )
+        );
+        assert!(env.browsers().is_empty());
+    }
 }
 
 #[test]
