@@ -1045,8 +1045,8 @@ fn open_with_reload_false_registers_without_reloading() {
     while on_bare.reloaded(Duration::from_millis(300)) {}
 
     // If a watched directory is deleted and recreated while viewers remain
-    // connected, a reload: false /open on the same file detects the stale
-    // directory inode and re-arms both the file and bare `/` watches.
+    // connected, a reload: false /open on the same file still refreshes both
+    // the file and bare `/` directory watches (even if the OS reuses the inode).
     let sub = root.join("sub");
     std::fs::create_dir(&sub).unwrap();
     let nested = sub.join("nested.md");

@@ -27,7 +27,7 @@
 //! than in a cookie: cookies are not kept apart by port, so a browser would
 //! hand one to every other server on 127.0.0.1 it visits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -285,33 +285,12 @@ struct Channel {
     watch: Option<Watch>,
 }
 
-/// A directory path paired with its filesystem identity `(dev, ino)` so a
-/// stale watcher on a deleted-and-recreated directory can be told apart from a
-/// live one.
-type DirStamp = (PathBuf, Option<(u64, u64)>);
-
 /// A directory watch and the task that turns its events into reloads. Dropping
 /// it stops both.
 struct Watch {
-    _watchers: Vec<notify::RecommendedWatcher>,
-    dirs: Vec<DirStamp>,
+    watchers: Vec<notify::RecommendedWatcher>,
+    events: mpsc::UnboundedSender<()>,
     task: JoinHandle<()>,
-}
-
-impl Watch {
-    /// Whether this watch still covers the exact directory inodes in `current`.
-    /// Catches deleted-and-recreated directories (whose watch stays attached to
-    /// the unlinked inode) and repointed symlinks whose target moved directories.
-    fn covers(&self, current: &[DirStamp]) -> bool {
-        !current.is_empty() && current.iter().all(|(_, id)| id.is_some()) && self.dirs == current
-    }
-}
-
-fn watch_covers(watch: &Option<Watch>, expected: Option<&[DirStamp]>) -> bool {
-    match (watch, expected) {
-        (Some(watch), Some(dirs)) => watch.covers(dirs),
-        _ => false,
-    }
 }
 
 impl Drop for Watch {
@@ -485,53 +464,86 @@ impl Shared {
         };
 
         let (events, incoming) = mpsc::unbounded_channel::<()>();
-        let (watchers, dirs) = watch_directories(&file, &events);
+        let watchers = watch_directories(&file, &events);
         if watchers.is_empty() {
             return;
         }
         let task = tokio::spawn(reload_on_change(self.clone(), key.clone(), file, incoming));
         channel.watch = Some(Watch {
-            _watchers: watchers,
-            dirs,
+            watchers,
+            events,
             task,
         });
     }
 
+    /// Replaces the directory watchers on `key`'s channel without aborting a
+    /// running debounce task, so a deleted-and-recreated directory or repointed
+    /// symlink recovers even when `reload` is false, while any in-flight save
+    /// still reloads other connected viewers.
+    fn refresh_watching(&self, inner: &mut Inner, key: &Key) {
+        let file = match key {
+            Some(path) => Some(path.clone()),
+            None => inner.last_opened.clone(),
+        };
+        let Some(channel) = inner.channels.get_mut(key) else {
+            return;
+        };
+        let Some(watch) = channel.watch.as_mut() else {
+            self.start_watching(inner, key);
+            return;
+        };
+        let Some(file) = file else {
+            channel.watch = None;
+            return;
+        };
+        let watchers = watch_directories(&file, &watch.events);
+        if watchers.is_empty() {
+            channel.watch = None;
+            return;
+        }
+        watch.watchers = watchers;
+        // Check once against the preserved fingerprint in case a write landed
+        // before the fresh watchers attached.
+        let _ = watch.events.send(());
+    }
+
     /// Re-arms the watch on a path that has pages connected. This is how a
     /// channel whose directory went away recovers: running `blueline` again
-    /// re-registers the file. When `preserve_if_covering` is `Some`, a live
-    /// watch that still covers those exact directory inodes is kept so a
-    /// pending debounced save is not aborted before it reloads other viewers.
-    fn rearm_watching(&self, key: &Key, preserve_if_covering: Option<&[DirStamp]>) {
+    /// re-registers the file. When `preserve_task` is true (no reload is being
+    /// broadcast), the directory watchers are refreshed without aborting the
+    /// running debounce task.
+    fn rearm_watching(&self, key: &Key, preserve_task: bool) {
         let mut inner = self.lock();
-        let needs_watch = inner.channels.get(key).is_some_and(|channel| {
-            !channel.clients.is_empty() && !watch_covers(&channel.watch, preserve_if_covering)
-        });
-        if needs_watch {
+        if !inner
+            .channels
+            .get(key)
+            .is_some_and(|channel| !channel.clients.is_empty())
+        {
+            return;
+        }
+        if preserve_task {
+            self.refresh_watching(&mut inner, key);
+        } else {
             self.start_watching(&mut inner, key);
         }
     }
 
     /// Points the follow-the-current-file channel at the new current file and,
     /// when `reload` is true, reloads the pages on it. When `reload` is false
-    /// and the current file did not change, a watch that still covers the
-    /// current directory inodes is kept so a pending debounced save is not
-    /// aborted.
-    fn retarget_current(
-        &self,
-        reload: bool,
-        current_changed: bool,
-        preserve_if_covering: Option<&[DirStamp]>,
-    ) {
+    /// and the current file did not change, the directory watchers are
+    /// refreshed in place so a deleted-and-recreated directory recovers without
+    /// aborting any pending debounced save.
+    fn retarget_current(&self, reload: bool, current_changed: bool) {
         {
             let mut inner = self.lock();
-            let needs_watch = inner.channels.get(&None).is_some_and(|channel| {
-                reload || current_changed || !watch_covers(&channel.watch, preserve_if_covering)
-            });
-            if !needs_watch {
+            if !inner.channels.contains_key(&None) {
                 return;
             }
-            self.start_watching(&mut inner, &None);
+            if reload || current_changed {
+                self.start_watching(&mut inner, &None);
+            } else {
+                self.refresh_watching(&mut inner, &None);
+            }
         }
         if reload {
             self.broadcast_reload(&None);
@@ -650,59 +662,29 @@ impl Shared {
 /// Watches the directory holding `file`, and its real directory when it is a
 /// symlink, sending a signal on every event but an access. Directories that
 /// cannot be watched are skipped.
-fn dir_ident(dir: &Path) -> Option<(u64, u64)> {
-    let meta = std::fs::metadata(dir).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
-    }
-}
-
-fn dir_snapshot(file: &Path) -> Vec<DirStamp> {
-    let mut dirs: Vec<PathBuf> = [file.to_path_buf(), real_path(file)]
-        .iter()
-        .filter_map(|path| path.parent().map(real_path))
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    dirs.into_iter()
-        .map(|dir| {
-            let ident = dir_ident(&dir);
-            (dir, ident)
-        })
-        .collect()
-}
-
 fn watch_directories(
     file: &Path,
     events: &mpsc::UnboundedSender<()>,
-) -> (Vec<notify::RecommendedWatcher>, Vec<DirStamp>) {
-    let mut watchers = Vec::new();
-    let mut watched = Vec::new();
-    for (dir, ident) in dir_snapshot(file) {
-        let events = events.clone();
-        let Ok(mut watcher) =
-            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                // Reading the file to render it is itself an access event.
-                if result.is_ok_and(|event| !matches!(event.kind, EventKind::Access(_))) {
-                    let _ = events.send(());
-                }
-            })
-        else {
-            continue;
-        };
-        if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-            watchers.push(watcher);
-            watched.push((dir, ident));
-        }
-    }
-    (watchers, watched)
+) -> Vec<notify::RecommendedWatcher> {
+    let dirs: HashSet<PathBuf> = [file.to_path_buf(), real_path(file)]
+        .iter()
+        .filter_map(|path| path.parent().map(real_path))
+        .collect();
+    dirs.iter()
+        .filter_map(|dir| {
+            let events = events.clone();
+            let mut watcher =
+                notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                    // Reading the file to render it is itself an access event.
+                    if result.is_ok_and(|event| !matches!(event.kind, EventKind::Access(_))) {
+                        let _ = events.send(());
+                    }
+                })
+                .ok()?;
+            watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+            Some(watcher)
+        })
+        .collect()
 }
 
 /// Reloads `key`'s pages, debounced, whenever a directory event finds the
@@ -1034,16 +1016,15 @@ async fn open(state: &Shared, request: Request) -> Response {
         Err(error) => return fail(error),
     };
     let key = Some(file.clone());
-    let preserve = (!should_reload).then(|| dir_snapshot(&file));
     // Before the reload: a channel whose watch was given up on is watching
     // nothing until this runs, and a page reloaded first would come back to a
     // still-dead stream.
-    state.rearm_watching(&key, preserve.as_deref());
+    state.rearm_watching(&key, !should_reload);
     if should_reload {
         state.broadcast_reload(&key);
     }
     if make_current {
-        state.retarget_current(should_reload, current_changed, preserve.as_deref());
+        state.retarget_current(should_reload, current_changed);
     }
     json_response(
         StatusCode::OK,
