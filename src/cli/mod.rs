@@ -339,23 +339,18 @@ impl Session {
         Ok(ExitCode::SUCCESS)
     }
 
-    /// `--stop`: this tab's preview goes too, since with the server gone it is
-    /// a page that will never reload. Only this tab's, and only previews.
-    /// Failing to close it is not a reason to leave the server running - the
-    /// part that was asked for - so it is reported and the stop carries on.
+    /// `--stop`: stops the render server first, then closes this tab's preview,
+    /// since with the server gone it is a page that will never reload. Only this
+    /// tab's, and only previews. If the port belongs to something else (or a
+    /// server refuses to stop), nothing in terminal-browser is touched.
     fn stop(&self) -> Result<ExitCode, Failure> {
-        let (closed, mut ok) = self.close_for_stop()?;
         let port = self.server.port;
-        match self.server.stop() {
-            Ok(true) => println!("blueline: stopped the server on {port}{closed}"),
-            Ok(false) => println!("blueline: no server on {port}{closed}"),
-            Err(failure) => {
-                failure.report();
-                if let Some(done) = closed.strip_prefix(" and ") {
-                    println!("blueline: {done}");
-                }
-                ok = false;
-            }
+        let stopped = self.server.stop()?;
+        let (closed, ok) = self.close_for_stop()?;
+        if stopped {
+            println!("blueline: stopped the server on {port}{closed}");
+        } else {
+            println!("blueline: no server on {port}{closed}");
         }
         Ok(if ok {
             ExitCode::SUCCESS
