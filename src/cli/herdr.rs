@@ -216,14 +216,20 @@ impl Herdr<'_> {
         Ok(pane)
     }
 
-    /// Points an existing preview at `file`. `action -- open` is not the way:
-    /// it opens a new tab every time. The page is told to go instead, deferred
-    /// to a task of its own so the eval's reply is sent before it unloads.
+    /// Points an existing preview at `file` and waits until the new document
+    /// has finished loading on `file`. `action -- open` is not the way: it
+    /// opens a new tab every time. The page is told to go instead, deferred to
+    /// a task of its own so the eval's reply is sent before it unloads. Closing
+    /// `window.__bluelineEvents` first stops an in-flight file-watcher reload
+    /// from racing the navigation, and stamping `window.__bluelineNav` lets the
+    /// readiness check tell the pre-navigation document from the new one even
+    /// when navigating a file onto itself.
     ///
     /// A preview with no target yet is a page still starting and is waited
-    /// for; only one that still has none, or refuses the eval, is reported as
-    /// not answering. --follow brings the preview to the front of its browser,
-    /// and `done` afterwards clears the "agent is acting" marker.
+    /// for; only one that still has none, refuses the eval, or never arrives
+    /// at `file` is reported as not answering. --follow brings the preview to
+    /// the front of its browser, and `done` afterwards clears the "agent is
+    /// acting" marker.
     pub fn navigate(&self, preview: &Preview, file: &Path) -> Result<bool, Failure> {
         let preview = if preview.target.is_empty() {
             match self.wait_preview(10)? {
@@ -235,16 +241,76 @@ impl Herdr<'_> {
         };
         let url = serde_json::to_string(&self.server.preview_url(file, "pane")?)
             .expect("a string serializes");
-        let script = format!("setTimeout(() => location.replace({url}), 0); true");
-        let navigated = quietly(
+        let marker =
+            serde_json::to_string(&crate::auth::random_hex(8)).expect("a string serializes");
+        let script = format!(
+            "window.__bluelineEvents?.close(); window.__bluelineNav = {marker}; setTimeout(() => location.replace({url}), 0); true"
+        );
+        let sent = quietly(
             self.tb()
                 .args(["action", "--follow", "--browser", &preview.key])
                 .args(["--tab", &preview.tab, "--", "eval", &script]),
         );
-        if navigated {
+        if !sent {
+            return Ok(false);
+        }
+        let landed = self.wait_navigated(&preview.key, &preview.tab, file, &marker, 10)?;
+        if landed {
             self.done(&preview);
         }
-        Ok(navigated)
+        Ok(landed)
+    }
+
+    /// Waits up to `secs` for `(key, tab)` to leave the pre-navigation document
+    /// and finish loading `file` past the `?ticket=` redirect.
+    fn wait_navigated(
+        &self,
+        key: &str,
+        tab: &str,
+        file: &Path,
+        marker: &str,
+        secs: u64,
+    ) -> Result<bool, Failure> {
+        let expected = file.to_string_lossy();
+        let expected_json = serde_json::to_string(expected.as_ref()).expect("a string serializes");
+        let ready = format!(
+            "window.__bluelineNav !== {marker} && document.readyState === \"complete\" && !new URLSearchParams(location.search).has(\"ticket\") && new URLSearchParams(location.search).get(\"file\") === {expected_json}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if self.navigation_landed(key, tab, expected.as_ref(), &ready)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn navigation_landed(
+        &self,
+        key: &str,
+        tab: &str,
+        expected: &str,
+        ready_script: &str,
+    ) -> Result<bool, Failure> {
+        let found = self.resolve(false)?;
+        let listed = found.previews.iter().any(|p| {
+            p.key == key
+                && p.tab == tab
+                && !p.target.is_empty()
+                && p.file.as_deref() == Some(expected)
+        });
+        if !listed {
+            return Ok(false);
+        }
+        let out = output(
+            self.tb()
+                .args(["action", "--browser", key, "--tab", tab])
+                .args(["--", "eval", ready_script]),
+        );
+        Ok(out.is_some_and(|s| s.trim() == "true"))
     }
 
     /// Clears the "agent is acting" marker an action leaves on a tab.

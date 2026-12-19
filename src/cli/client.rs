@@ -443,16 +443,19 @@ impl Server {
         ))
     }
 
-    /// Registers a file with the server, which is also what reloads a page
-    /// already showing it. `current: false` registers it without making it the
-    /// file a bare `/` follows - see the browser path for why.
-    pub fn open(&self, file: &Path, current: bool) -> Result<(), Failure> {
+    /// Registers a file with the server, and when `reload` is true also
+    /// reloads pages already showing it. `current: false` registers it without
+    /// making it the file a bare `/` follows - see the browser path for why.
+    /// `reload: false` avoids racing a server-side SSE reload against an
+    /// explicit navigation of the same preview tab.
+    pub fn open(&self, file: &Path, current: bool, reload: bool) -> Result<(), Failure> {
         if self.trusted.borrow().is_none() {
             return Err(self.unproved());
         }
         let body = serde_json::json!({
             "path": file.to_string_lossy(),
             "current": current,
+            "reload": reload,
         })
         .to_string();
         let Some(reply) = self.post("/open", &body, Duration::from_secs(10)) else {
@@ -738,7 +741,7 @@ mod tests {
     fn nothing_is_sent_to_an_unproved_server() {
         let server = Server::new(9);
         assert!(server.preview_url(Path::new("/a.md"), "pane").is_err());
-        assert!(server.open(Path::new("/a.md"), true).is_err());
+        assert!(server.open(Path::new("/a.md"), true, true).is_err());
         assert_eq!(server.tab_viewers(Path::new("/a.md")), 0);
         assert!(server.files().file.is_none());
     }
