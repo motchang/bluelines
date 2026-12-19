@@ -988,6 +988,7 @@ struct OpenRequest {
     path: Option<String>,
     current: Option<bool>,
     reload: Option<bool>,
+    reload_current: Option<bool>,
 }
 
 async fn open(state: &Shared, request: Request) -> Response {
@@ -1009,8 +1010,11 @@ async fn open(state: &Shared, request: Request) -> Response {
         return fail("missing path".to_owned());
     };
     // Absent means current / reload, so an older caller still works.
+    // `reload_current` defaults to `reload` so `{ "reload": false }` alone
+    // suppresses both channels.
     let make_current = open.current != Some(false);
-    let should_reload = open.reload != Some(false);
+    let reload_file = open.reload != Some(false);
+    let reload_current = open.reload_current.unwrap_or(reload_file);
     let (file, current_changed) = match state.register_file(&path, make_current) {
         Ok(result) => result,
         Err(error) => return fail(error),
@@ -1019,12 +1023,12 @@ async fn open(state: &Shared, request: Request) -> Response {
     // Before the reload: a channel whose watch was given up on is watching
     // nothing until this runs, and a page reloaded first would come back to a
     // still-dead stream.
-    state.rearm_watching(&key, !should_reload);
-    if should_reload {
+    state.rearm_watching(&key, !reload_file);
+    if reload_file {
         state.broadcast_reload(&key);
     }
     if make_current {
-        state.retarget_current(should_reload, current_changed);
+        state.retarget_current(reload_current, current_changed);
     }
     json_response(
         StatusCode::OK,

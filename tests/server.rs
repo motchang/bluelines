@@ -1044,6 +1044,48 @@ fn open_with_reload_false_registers_without_reloading() {
     assert!(on_bare.reloaded(RELOAD_WAIT));
     while on_bare.reloaded(Duration::from_millis(300)) {}
 
+    // Independent channel control: reload: false with reload_current: true
+    // suppresses the file channel while still moving bare `/` to `first`.
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(
+            &serde_json::json!({
+                "path": first,
+                "current": true,
+                "reload": false,
+                "reload_current": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(reply.status, 200);
+    assert!(!on_first.reloaded(QUIET_WAIT));
+    assert!(on_bare.reloaded(RELOAD_WAIT));
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+
+    // And reload: true with reload_current: false reloads the file channel
+    // while leaving bare `/` quiet.
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(
+            &serde_json::json!({
+                "path": first,
+                "current": true,
+                "reload": true,
+                "reload_current": false,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(reply.status, 200);
+    assert!(on_first.reloaded(RELOAD_WAIT));
+    assert!(!on_bare.reloaded(QUIET_WAIT));
+    while on_first.reloaded(Duration::from_millis(300)) {}
+
     // If a watched directory is deleted and recreated while viewers remain
     // connected, a reload: false /open on the same file still refreshes both
     // the file and bare `/` directory watches (even if the OS reuses the inode).

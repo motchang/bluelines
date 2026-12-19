@@ -160,6 +160,22 @@ pub struct Server {
     trusted: RefCell<Option<String>>,
 }
 
+/// Which reload channels `/open` should broadcast to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reload {
+    /// Reload pages showing `?file=<path>`.
+    pub file: bool,
+    /// Reload bare `/` pages when `current` is true.
+    pub current: bool,
+}
+
+impl Reload {
+    pub const ALL: Reload = Reload {
+        file: true,
+        current: true,
+    };
+}
+
 impl Server {
     pub fn new(port: u16) -> Server {
         Server {
@@ -443,19 +459,20 @@ impl Server {
         ))
     }
 
-    /// Registers a file with the server, and when `reload` is true also
-    /// reloads pages already showing it. `current: false` registers it without
-    /// making it the file a bare `/` follows - see the browser path for why.
-    /// `reload: false` avoids racing a server-side SSE reload against an
-    /// explicit navigation of the same preview tab.
-    pub fn open(&self, file: &Path, current: bool, reload: bool) -> Result<(), Failure> {
+    /// Registers a file with the server and reloads whichever channels `reload`
+    /// selects. `current: false` registers it without making it the file a bare
+    /// `/` follows - see the browser path for why. Suppressing the channel a
+    /// reused preview tab is subscribed to avoids racing a server-side SSE
+    /// reload against explicit navigation while still notifying other channels.
+    pub fn open(&self, file: &Path, current: bool, reload: Reload) -> Result<(), Failure> {
         if self.trusted.borrow().is_none() {
             return Err(self.unproved());
         }
         let body = serde_json::json!({
             "path": file.to_string_lossy(),
             "current": current,
-            "reload": reload,
+            "reload": reload.file,
+            "reload_current": reload.current,
         })
         .to_string();
         let Some(reply) = self.post("/open", &body, Duration::from_secs(10)) else {
@@ -741,7 +758,7 @@ mod tests {
     fn nothing_is_sent_to_an_unproved_server() {
         let server = Server::new(9);
         assert!(server.preview_url(Path::new("/a.md"), "pane").is_err());
-        assert!(server.open(Path::new("/a.md"), true, true).is_err());
+        assert!(server.open(Path::new("/a.md"), true, Reload::ALL).is_err());
         assert_eq!(server.tab_viewers(Path::new("/a.md")), 0);
         assert!(server.files().file.is_none());
     }

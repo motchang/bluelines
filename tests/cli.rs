@@ -736,9 +736,13 @@ fn term_reuse_suppresses_competing_reload_and_waits_for_navigation() {
             .collect();
         assert_eq!(opens.len(), 4, "{opens:?}");
         assert_eq!(opens[0]["reload"], true, "{opens:?}");
+        assert_eq!(opens[0]["reload_current"], true, "{opens:?}");
         assert_eq!(opens[1]["reload"], false, "{opens:?}");
+        assert_eq!(opens[1]["reload_current"], true, "{opens:?}");
         assert_eq!(opens[2]["reload"], true, "{opens:?}");
-        assert_eq!(opens[3]["reload"], false, "{opens:?}");
+        assert_eq!(opens[2]["reload_current"], true, "{opens:?}");
+        assert_eq!(opens[3]["reload"], true, "{opens:?}");
+        assert_eq!(opens[3]["reload_current"], false, "{opens:?}");
     }
 
     // 2. navigate() waits for the new document to finish loading for both
