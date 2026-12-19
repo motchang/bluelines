@@ -1042,6 +1042,37 @@ fn open_with_reload_false_registers_without_reloading() {
     // Saving the new file still triggers a watcher reload on bare `/`.
     write(&second, "second, edited");
     assert!(on_bare.reloaded(RELOAD_WAIT));
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+
+    // If a watched directory is deleted and recreated while viewers remain
+    // connected, a reload: false /open on the same file detects the stale
+    // directory inode and re-arms both the file and bare `/` watches.
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let nested = sub.join("nested.md");
+    write(&nested, "v1");
+    assert_eq!(server.open(&nested, Some(true)).status, 200);
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+    let on_nested = server.events(&format!("/events?file={}", query(&nested)));
+    settle();
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    write(&nested, "v2");
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(&serde_json::json!({ "path": nested, "current": true, "reload": false }).to_string()),
+    );
+    assert_eq!(reply.status, 200);
+    while on_nested.reloaded(Duration::from_millis(300)) {}
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+    settle();
+
+    write(&nested, "v3");
+    assert!(on_nested.reloaded(RELOAD_WAIT));
+    assert!(on_bare.reloaded(RELOAD_WAIT));
 }
 
 #[test]
