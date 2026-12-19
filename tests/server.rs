@@ -981,6 +981,143 @@ fn opening_again_reloads_the_open_pages() {
 }
 
 #[test]
+fn open_with_reload_false_registers_without_reloading() {
+    let server = Server::start();
+    let (_dir, root) = workdir();
+    let first = root.join("first.md");
+    let second = root.join("second.md");
+    write(&first, "first");
+    write(&second, "second");
+    assert_eq!(server.open(&first, Some(true)).status, 200);
+
+    let on_first = server.events(&format!("/events?file={}", query(&first)));
+    let on_bare = server.events("/events?surface=pane");
+    settle();
+
+    // Re-opening the same file with reload: false does not broadcast a reload.
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(&serde_json::json!({ "path": first, "current": true, "reload": false }).to_string()),
+    );
+    assert_eq!(reply.status, 200);
+    assert!(!on_first.reloaded(QUIET_WAIT));
+    assert!(!on_bare.reloaded(QUIET_WAIT));
+
+    // Editing `first` right before a reload: false /open on the same file must
+    // preserve the active watch so other connected viewers still reload.
+    write(&first, "first, edited");
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(&serde_json::json!({ "path": first, "current": true, "reload": false }).to_string()),
+    );
+    assert_eq!(reply.status, 200);
+    assert!(on_first.reloaded(RELOAD_WAIT));
+    assert!(on_bare.reloaded(RELOAD_WAIT));
+    while on_first.reloaded(Duration::from_millis(300)) {}
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+
+    // Opening a new file with reload: false registers it, updates last_opened,
+    // and retargets the bare `/` watcher without broadcasting a competing reload.
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(&serde_json::json!({ "path": second, "current": true, "reload": false }).to_string()),
+    );
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&second))).status,
+        200
+    );
+    assert_eq!(
+        server.get("/health").json()["file"],
+        second.to_str().unwrap()
+    );
+    assert!(!on_bare.reloaded(QUIET_WAIT));
+
+    // Saving the new file still triggers a watcher reload on bare `/`.
+    write(&second, "second, edited");
+    assert!(on_bare.reloaded(RELOAD_WAIT));
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+
+    // Independent channel control: reload: false with reload_current: true
+    // suppresses the file channel while still moving bare `/` to `first`.
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(
+            &serde_json::json!({
+                "path": first,
+                "current": true,
+                "reload": false,
+                "reload_current": true,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(reply.status, 200);
+    assert!(!on_first.reloaded(QUIET_WAIT));
+    assert!(on_bare.reloaded(RELOAD_WAIT));
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+
+    // And reload: true with reload_current: false reloads the file channel
+    // while leaving bare `/` quiet.
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(
+            &serde_json::json!({
+                "path": first,
+                "current": true,
+                "reload": true,
+                "reload_current": false,
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(reply.status, 200);
+    assert!(on_first.reloaded(RELOAD_WAIT));
+    assert!(!on_bare.reloaded(QUIET_WAIT));
+    while on_first.reloaded(Duration::from_millis(300)) {}
+
+    // If a watched directory is deleted and recreated while viewers remain
+    // connected, a reload: false /open on the same file still refreshes both
+    // the file and bare `/` directory watches (even if the OS reuses the inode).
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let nested = sub.join("nested.md");
+    write(&nested, "v1");
+    assert_eq!(server.open(&nested, Some(true)).status, 200);
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+    let on_nested = server.events(&format!("/events?file={}", query(&nested)));
+    settle();
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    write(&nested, "v2");
+    let reply = server.request(
+        "POST",
+        "/open",
+        &[("content-type", "application/json")],
+        Some(&serde_json::json!({ "path": nested, "current": true, "reload": false }).to_string()),
+    );
+    assert_eq!(reply.status, 200);
+    while on_nested.reloaded(Duration::from_millis(300)) {}
+    while on_bare.reloaded(Duration::from_millis(300)) {}
+    settle();
+
+    write(&nested, "v3");
+    assert!(on_nested.reloaded(RELOAD_WAIT));
+    assert!(on_bare.reloaded(RELOAD_WAIT));
+}
+
+#[test]
 fn viewers_count_connected_tabs_only() {
     let server = Server::start();
     let (_dir, root) = workdir();

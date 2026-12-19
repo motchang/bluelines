@@ -20,6 +20,8 @@ pub struct Preview {
     /// The tab's CDP target, empty while the page is still starting: `ls` lists
     /// a tab before it has one, and every `action` against it fails until then.
     pub target: String,
+    /// The `file` query parameter in the tab's URL, if any (`None` on bare `/`).
+    pub file: Option<String>,
 }
 
 /// A parsed listing. A shape this does not recognise fails rather than reading
@@ -65,6 +67,16 @@ fn is_preview(tab: &Value, base: &str) -> bool {
         .is_some_and(|path| path == "/" || path.starts_with("/?"))
 }
 
+/// The `file` query parameter of a preview URL, if present and non-empty.
+fn preview_file(url: &str) -> Option<String> {
+    let without_hash = url.split('#').next()?;
+    let (_, query) = without_hash.split_once('?')?;
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "file")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+}
+
 /// One browser's preview tabs, each with whether it is the active one. A
 /// browser without a key or a pane cannot be driven and has none.
 fn browser_previews(browser: &Value, base: &str) -> Vec<(bool, Preview)> {
@@ -79,6 +91,7 @@ fn browser_previews(browser: &Value, base: &str) -> Vec<(bool, Preview)> {
     let all = here.len() == all_tabs.len();
     here.into_iter()
         .filter_map(|t| {
+            let url = t.get("url").and_then(Value::as_str).unwrap_or_default();
             let preview = Preview {
                 key: key.clone(),
                 tab: scalar(t.get("id"))?,
@@ -89,6 +102,7 @@ fn browser_previews(browser: &Value, base: &str) -> Vec<(bool, Preview)> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
+                file: preview_file(url),
             };
             Some((t.get("active") == Some(&Value::Bool(true)), preview))
         })
@@ -210,6 +224,7 @@ mod tests {
                     pane: "p1".into(),
                     all: true,
                     target: String::new(),
+                    file: None,
                 },
                 Preview {
                     key: "b1".into(),
@@ -217,6 +232,7 @@ mod tests {
                     pane: "p1".into(),
                     all: true,
                     target: "T1".into(),
+                    file: Some("/a.md".into()),
                 },
             ]
         );
@@ -287,5 +303,41 @@ mod tests {
         assert_eq!(l.lingering(&["b1".into()]), 1);
         assert_eq!(l.lingering(&["b3".into()]), 0);
         assert_eq!(l.lingering(&[]), 0);
+    }
+
+    #[test]
+    fn preview_file_decodes_query_and_ignores_fragment() {
+        for path in [
+            "/a b/日本.md",
+            "/a+b/c#d?e%20f&g=h/-lead.md",
+            "/tmp/hello world/file+1.md",
+        ] {
+            let pre_redirect = format!(
+                "http://127.0.0.1:43128/?file={}&surface=pane&ticket=aa",
+                crate::cli::client::uri_encode(path)
+            );
+            assert_eq!(preview_file(&pre_redirect).as_deref(), Some(path));
+
+            let mut post_query = form_urlencoded::Serializer::new(String::new());
+            post_query
+                .append_pair("file", path)
+                .append_pair("surface", "pane")
+                .append_pair("key", "k");
+            let post_redirect = format!("http://127.0.0.1:43128/?{}#sec", post_query.finish());
+            assert_eq!(preview_file(&post_redirect).as_deref(), Some(path));
+        }
+        assert_eq!(preview_file("http://127.0.0.1:43128/"), None);
+        assert_eq!(
+            preview_file("http://127.0.0.1:43128/#?file=%2Fother.md"),
+            None
+        );
+        assert_eq!(
+            preview_file("http://127.0.0.1:43128/?surface=pane&key=k"),
+            None
+        );
+        assert_eq!(
+            preview_file("http://127.0.0.1:43128/?file=&surface=pane"),
+            None
+        );
     }
 }

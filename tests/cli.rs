@@ -34,6 +34,16 @@ case $cmd in
     sep=''
     for f in "$d"/*; do
       [ -f "$f" ] || continue
+      case $f in *.pending|*.wait) continue ;; esac
+      if [ -f "$f.wait" ]; then
+        left=$(cat "$f.wait")
+        if [ "$left" -le 1 ]; then
+          mv "$f.pending" "$f"
+          rm -f "$f.wait"
+        else
+          printf '%s\n' "$((left - 1))" > "$f.wait"
+        fi
+      fi
       key=$(basename "$f")
       read -r tab pane < "$f"
       printf '%s{"key":"%s","pane":{"tab":"%s","pane":"%s"},"tabs":[' "$sep" "$key" "$tab" "$pane"
@@ -69,9 +79,29 @@ case $cmd in
     f="$d/$key"
     case $1 in
       eval)
-        url=$(printf '%s' "$2" | sed 's/.*replace("\([^"]*\)").*/\1/')
-        awk -v t="$tab" -v u="$url" 'NR > 1 && $1 == t { $2 = u } { print }' "$f" > "$f.new"
-        mv "$f.new" "$f"
+        case $2 in
+          *location.replace*)
+            url=$(printf '%s' "$2" | sed 's/.*replace("\([^"]*\)").*/\1/')
+            awk -v t="$tab" -v u="$url" 'NR > 1 && $1 == t { $2 = u } { print }' "$f" > "$f.new"
+            if [ -n "${FAKE_NAVIGATE_POLLS:-}" ] && [ "$FAKE_NAVIGATE_POLLS" -gt 0 ]; then
+              mv "$f.new" "$f.pending"
+              printf '%s\n' "$FAKE_NAVIGATE_POLLS" > "$f.wait"
+            else
+              mv "$f.new" "$f"
+            fi
+            printf 'true\n'
+            ;;
+          *__bluelineNav*)
+            res=true
+            [ -f "$f.wait" ] && res=false
+            if [ -n "${AGENT_BROWSER_JSON:-}" ]; then
+              printf '{"success":true,"data":{"result":%s}}\n' "$res"
+            else
+              printf '%s\n' "$res"
+            fi
+            ;;
+          *) printf 'ACTION %s\n' "$*" ;;
+        esac
         ;;
       tab)
         awk -v t="$tab" 'NR == 1 || $1 != t' "$f" > "$f.new"
@@ -490,13 +520,13 @@ fn opener_failure_does_not_print_live_ticket() {
 /// An authenticated mock blueline server on `env`'s port: writes a matching
 /// token file under `env`'s `XDG_RUNTIME_DIR`, answers `/health` with valid
 /// HMAC proof for the `blueline` binary, responds to `/viewers`, `/open`,
-/// `/ticket`, and `/shutdown`, and records every request line it receives.
+/// `/ticket`, and `/shutdown`, and records every `(request_line, body)` pair.
 fn mock_blueline(
     env: &Env,
     listener: TcpListener,
     viewers: u64,
     accept_open: bool,
-) -> std::sync::mpsc::Receiver<String> {
+) -> std::sync::mpsc::Receiver<(String, String)> {
     use hmac::{Hmac, KeyInit, Mac};
     use std::io::{BufRead, BufReader, Write};
 
@@ -531,13 +561,17 @@ fn mock_blueline(
                     }
                 }
             }
+            let mut req_body = Vec::new();
             if content_length > 0 {
                 use std::io::Read;
-                let mut discard = vec![0u8; content_length];
-                let _ = reader.read_exact(&mut discard);
+                req_body.resize(content_length, 0);
+                let _ = reader.read_exact(&mut req_body);
             }
             let line = first.trim().to_owned();
-            let _ = seen.send(line.clone());
+            let _ = seen.send((
+                line.clone(),
+                String::from_utf8_lossy(&req_body).into_owned(),
+            ));
 
             let (status, body, stop) = if line.starts_with("GET /health ") {
                 let mut obj = serde_json::json!({
@@ -613,7 +647,7 @@ fn browser_preview_mints_ticket_only_when_opening_a_new_tab() {
             err.contains("neither open nor xdg-open is on PATH"),
             "{err}"
         );
-        let seen: Vec<String> = requests.try_iter().collect();
+        let seen: Vec<String> = requests.try_iter().map(|(l, _)| l).collect();
         assert!(seen.is_empty(), "{seen:?}");
     }
 
@@ -625,7 +659,7 @@ fn browser_preview_mints_ticket_only_when_opening_a_new_tab() {
         fs::write(&text, "plain").unwrap();
         let err = env.fails(&["--browser", text.to_str().unwrap()]);
         assert!(err.contains("would not take"), "{err}");
-        let seen: Vec<String> = requests.try_iter().collect();
+        let seen: Vec<String> = requests.try_iter().map(|(l, _)| l).collect();
         assert!(
             seen.iter().any(|r| r.starts_with("POST /open ")),
             "{seen:?}"
@@ -644,7 +678,7 @@ fn browser_preview_mints_ticket_only_when_opening_a_new_tab() {
         let file = env.markdown("a.md");
         let out = env.ok(&[file.to_str().unwrap()]);
         assert!(out.contains("already open in a browser tab"), "{out}");
-        let seen: Vec<String> = requests.try_iter().collect();
+        let seen: Vec<String> = requests.try_iter().map(|(l, _)| l).collect();
         assert!(
             seen.iter().any(|r| r.starts_with("POST /open ")),
             "{seen:?}"
@@ -662,7 +696,7 @@ fn browser_preview_mints_ticket_only_when_opening_a_new_tab() {
         let requests = mock_blueline(&env, listener, 0, true);
         let file = env.markdown("a.md");
         env.ok(&[file.to_str().unwrap()]);
-        let seen: Vec<String> = requests.try_iter().collect();
+        let seen: Vec<String> = requests.try_iter().map(|(l, _)| l).collect();
         let open_at = seen
             .iter()
             .position(|r| r.starts_with("POST /open "))
@@ -673,6 +707,81 @@ fn browser_preview_mints_ticket_only_when_opening_a_new_tab() {
             .unwrap();
         assert!(open_at < ticket_at, "{seen:?}");
         assert_eq!(env.opened(), vec![env.url(&file, "tab")]);
+    }
+}
+
+#[test]
+fn term_reuse_suppresses_competing_reload_and_waits_for_navigation() {
+    // 1. Reusing a pane suppresses /open reload only when the reused tab is on
+    //    a channel /open would broadcast to (same file or bare `/`). Opening a
+    //    fresh pane or switching to a different file keeps reload: true so bare
+    //    `/` tabs and other tabs on the target file still update.
+    {
+        let (env, listener) = Env::with_listener_in(true);
+        let requests = mock_blueline(&env, listener, 0, true);
+        let a = env.markdown("a.md");
+        let b = env.markdown("b.md");
+
+        env.ok(&["--term", a.to_str().unwrap()]);
+        env.ok(&["--term", a.to_str().unwrap()]);
+        env.ok(&["--term", b.to_str().unwrap()]);
+
+        // A reused tab currently on bare `/` also suppresses /open reload.
+        let bare = format!("t1 p10\n1 http://127.0.0.1:{}/\n", env.port);
+        fs::write(env.path("browsers/kp10"), bare).unwrap();
+        env.ok(&["--term", a.to_str().unwrap()]);
+
+        let opens: Vec<serde_json::Value> = requests
+            .try_iter()
+            .filter(|(line, _)| line.starts_with("POST /open "))
+            .map(|(_, body)| serde_json::from_str(&body).unwrap())
+            .collect();
+        assert_eq!(opens.len(), 4, "{opens:?}");
+        assert_eq!(opens[0]["reload"], true, "{opens:?}");
+        assert_eq!(opens[0]["reload_current"], true, "{opens:?}");
+        assert_eq!(opens[1]["reload"], false, "{opens:?}");
+        assert_eq!(opens[1]["reload_current"], true, "{opens:?}");
+        assert_eq!(opens[2]["reload"], true, "{opens:?}");
+        assert_eq!(opens[2]["reload_current"], true, "{opens:?}");
+        assert_eq!(opens[3]["reload"], true, "{opens:?}");
+        assert_eq!(opens[3]["reload_current"], false, "{opens:?}");
+    }
+
+    // 2. navigate() waits for the new document to finish loading for both
+    //    cross-file (a -> b) and same-file (b -> b) reuse.
+    {
+        let env = Env::new(true);
+        let a = env.markdown("a.md");
+        let b = env.markdown("b.md");
+        env.ok(&["--term", a.to_str().unwrap()]);
+
+        for (label, target, json_mode) in [
+            ("cross-file", &b, false),
+            ("same-file", &b, false),
+            ("json-output", &a, true),
+        ] {
+            let mut cmd = env.command(&["--term", target.to_str().unwrap()]);
+            cmd.env("FAKE_NAVIGATE_POLLS", "3");
+            if json_mode {
+                cmd.env("AGENT_BROWSER_JSON", "1");
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{label} blueline --term failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                env.browsers(),
+                vec![(
+                    "kp10".into(),
+                    format!("t1 p10\n1 {}\n", env.url(target, "pane"))
+                )],
+                "{label}"
+            );
+            assert!(!env.path("browsers/kp10.pending").exists(), "{label}");
+            assert!(!env.path("browsers/kp10.wait").exists(), "{label}");
+        }
     }
 }
 

@@ -288,7 +288,8 @@ struct Channel {
 /// A directory watch and the task that turns its events into reloads. Dropping
 /// it stops both.
 struct Watch {
-    _watchers: Vec<notify::RecommendedWatcher>,
+    watchers: Vec<notify::RecommendedWatcher>,
+    events: mpsc::UnboundedSender<()>,
     task: JoinHandle<()>,
 }
 
@@ -469,42 +470,91 @@ impl Shared {
         }
         let task = tokio::spawn(reload_on_change(self.clone(), key.clone(), file, incoming));
         channel.watch = Some(Watch {
-            _watchers: watchers,
+            watchers,
+            events,
             task,
         });
     }
 
+    /// Replaces the directory watchers on `key`'s channel without aborting a
+    /// running debounce task, so a deleted-and-recreated directory or repointed
+    /// symlink recovers even when `reload` is false, while any in-flight save
+    /// still reloads other connected viewers.
+    fn refresh_watching(&self, inner: &mut Inner, key: &Key) {
+        let file = match key {
+            Some(path) => Some(path.clone()),
+            None => inner.last_opened.clone(),
+        };
+        let Some(channel) = inner.channels.get_mut(key) else {
+            return;
+        };
+        let Some(watch) = channel.watch.as_mut() else {
+            self.start_watching(inner, key);
+            return;
+        };
+        let Some(file) = file else {
+            channel.watch = None;
+            return;
+        };
+        let watchers = watch_directories(&file, &watch.events);
+        if watchers.is_empty() {
+            channel.watch = None;
+            return;
+        }
+        watch.watchers = watchers;
+        // Check once against the preserved fingerprint in case a write landed
+        // before the fresh watchers attached.
+        let _ = watch.events.send(());
+    }
+
     /// Re-arms the watch on a path that has pages connected. This is how a
     /// channel whose directory went away recovers: running `blueline` again
-    /// re-registers the file.
-    fn rearm_watching(&self, key: &Key) {
+    /// re-registers the file. When `preserve_task` is true (no reload is being
+    /// broadcast), the directory watchers are refreshed without aborting the
+    /// running debounce task.
+    fn rearm_watching(&self, key: &Key, preserve_task: bool) {
         let mut inner = self.lock();
-        if inner
+        if !inner
             .channels
             .get(key)
             .is_some_and(|channel| !channel.clients.is_empty())
         {
+            return;
+        }
+        if preserve_task {
+            self.refresh_watching(&mut inner, key);
+        } else {
             self.start_watching(&mut inner, key);
         }
     }
 
-    /// Points the follow-the-current-file channel at the new current file and
-    /// reloads the pages on it.
-    fn retarget_current(&self) {
+    /// Points the follow-the-current-file channel at the new current file and,
+    /// when `reload` is true, reloads the pages on it. When `reload` is false
+    /// and the current file did not change, the directory watchers are
+    /// refreshed in place so a deleted-and-recreated directory recovers without
+    /// aborting any pending debounced save.
+    fn retarget_current(&self, reload: bool, current_changed: bool) {
         {
             let mut inner = self.lock();
             if !inner.channels.contains_key(&None) {
                 return;
             }
-            self.start_watching(&mut inner, &None);
+            if reload || current_changed {
+                self.start_watching(&mut inner, &None);
+            } else {
+                self.refresh_watching(&mut inner, &None);
+            }
         }
-        self.broadcast_reload(&None);
+        if reload {
+            self.broadcast_reload(&None);
+        }
     }
 
     /// Registers a markdown file and, if `make_current`, makes it the file a
     /// bare `/` shows. A browser-tab preview registers without moving it, so a
-    /// tab never drags a pane on `/` onto a different file.
-    fn register_file(&self, raw: &str, make_current: bool) -> Result<PathBuf, String> {
+    /// tab never drags a pane on `/` onto a different file. Returns the
+    /// resolved path and whether `last_opened` changed.
+    fn register_file(&self, raw: &str, make_current: bool) -> Result<(PathBuf, bool), String> {
         let file = resolve(&cwd(), Path::new(raw));
         if !render::is_markdown(&file) {
             return Err(format!("not a markdown file: {}", file.display()));
@@ -516,10 +566,11 @@ impl Shared {
         let mut inner = self.lock();
         inner.registered.insert(file.clone(), registration);
         inner.last_registered = Some(file.clone());
+        let current_changed = make_current && inner.last_opened.as_ref() != Some(&file);
         if make_current {
             inner.last_opened = Some(file.clone());
         }
-        Ok(file)
+        Ok((file, current_changed))
     }
 
     /// The channel and file a request's `?file=` asks for, or `None` when it
@@ -936,6 +987,8 @@ fn health(state: &Shared, headers: &HeaderMap) -> Response {
 struct OpenRequest {
     path: Option<String>,
     current: Option<bool>,
+    reload: Option<bool>,
+    reload_current: Option<bool>,
 }
 
 async fn open(state: &Shared, request: Request) -> Response {
@@ -956,20 +1009,26 @@ async fn open(state: &Shared, request: Request) -> Response {
     let Some(path) = open.path.filter(|path| !path.is_empty()) else {
         return fail("missing path".to_owned());
     };
-    // Absent means current, so an older caller still works.
+    // Absent means current / reload, so an older caller still works.
+    // `reload_current` defaults to `reload` so `{ "reload": false }` alone
+    // suppresses both channels.
     let make_current = open.current != Some(false);
-    let file = match state.register_file(&path, make_current) {
-        Ok(file) => file,
+    let reload_file = open.reload != Some(false);
+    let reload_current = open.reload_current.unwrap_or(reload_file);
+    let (file, current_changed) = match state.register_file(&path, make_current) {
+        Ok(result) => result,
         Err(error) => return fail(error),
     };
     let key = Some(file.clone());
     // Before the reload: a channel whose watch was given up on is watching
     // nothing until this runs, and a page reloaded first would come back to a
     // still-dead stream.
-    state.rearm_watching(&key);
-    state.broadcast_reload(&key);
+    state.rearm_watching(&key, !reload_file);
+    if reload_file {
+        state.broadcast_reload(&key);
+    }
     if make_current {
-        state.retarget_current();
+        state.retarget_current(reload_current, current_changed);
     }
     json_response(
         StatusCode::OK,
@@ -1456,7 +1515,8 @@ impl Shell<'_> {
 <script src="/assets/highlight.js" nonce="{nonce}"></script>
 <script src="/assets/mermaid.min.js" nonce="{nonce}"></script>
 <script nonce="{nonce}">
-  new EventSource({events}).onmessage = () => location.reload();
+  window.__bluelineEvents = new EventSource({events});
+  window.__bluelineEvents.onmessage = () => location.reload();
   hljs.highlightAll();
   const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
   mermaid.initialize({{

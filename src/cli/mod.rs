@@ -314,7 +314,7 @@ impl Session {
     /// counted.
     fn preview_in_browser(&self, file: &Path, opener: &str) -> Result<ExitCode, Failure> {
         let showing = self.server.tab_viewers(file);
-        self.server.open(file, false)?;
+        self.server.open(file, false, client::Reload::ALL)?;
         if showing > 0 {
             println!(
                 "blueline: {} is already open in a browser tab - reloaded that instead of opening another",
@@ -406,7 +406,7 @@ impl Session {
         };
         // Handed over before anything is closed, because closing is
         // destructive and this is the last step that can still refuse.
-        self.server.open(&file, true)?;
+        self.server.open(&file, true, client::Reload::ALL)?;
         herdr.close_previews()?;
         let opened = herdr.open_preview(&file)?;
         println!(
@@ -464,7 +464,8 @@ impl Session {
         let herdr = self.herdr("--term")?;
         let file = self.named_file(file)?;
         let found = herdr.resolve(true)?;
-        self.server.open(&file, true)?;
+        self.server
+            .open(&file, true, term_reload(found.first(), &file))?;
         let opened = match found.first() {
             None => format!(" {}", herdr.open_preview(&file)?),
             Some(preview) => {
@@ -490,6 +491,26 @@ impl Session {
         herdr.close_previews()?;
         herdr.open_preview(file)?;
         Ok(())
+    }
+}
+
+/// Which `/open` channels to reload before navigating `preview` to `file`.
+/// Suppresses only the channel(s) `preview` itself may be subscribed to, so
+/// other tabs on `file` and separate bare `/` viewers still update.
+fn term_reload(preview: Option<&Preview>, file: &Path) -> client::Reload {
+    let Some(p) = preview else {
+        return client::Reload::ALL;
+    };
+    if p.target.is_empty() {
+        return client::Reload {
+            file: false,
+            current: false,
+        };
+    }
+    let expected = file.to_string_lossy();
+    client::Reload {
+        file: p.file.as_deref() != Some(expected.as_ref()),
+        current: p.file.is_some(),
     }
 }
 
