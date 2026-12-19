@@ -92,10 +92,12 @@ case $cmd in
             printf 'true\n'
             ;;
           *__bluelineNav*)
-            if [ -f "$f.wait" ]; then
-              printf 'false\n'
+            res=true
+            [ -f "$f.wait" ] && res=false
+            if [ -n "${AGENT_BROWSER_JSON:-}" ]; then
+              printf '{"success":true,"data":{"result":%s}}\n' "$res"
             else
-              printf 'true\n'
+              printf '%s\n' "$res"
             fi
             ;;
           *) printf 'ACTION %s\n' "$*" ;;
@@ -753,12 +755,17 @@ fn term_reuse_suppresses_competing_reload_and_waits_for_navigation() {
         let b = env.markdown("b.md");
         env.ok(&["--term", a.to_str().unwrap()]);
 
-        for (label, target) in [("cross-file", &b), ("same-file", &b)] {
-            let out = env
-                .command(&["--term", target.to_str().unwrap()])
-                .env("FAKE_NAVIGATE_POLLS", "3")
-                .output()
-                .unwrap();
+        for (label, target, json_mode) in [
+            ("cross-file", &b, false),
+            ("same-file", &b, false),
+            ("json-output", &a, true),
+        ] {
+            let mut cmd = env.command(&["--term", target.to_str().unwrap()]);
+            cmd.env("FAKE_NAVIGATE_POLLS", "3");
+            if json_mode {
+                cmd.env("AGENT_BROWSER_JSON", "1");
+            }
+            let out = cmd.output().unwrap();
             assert!(
                 out.status.success(),
                 "{label} blueline --term failed: {}",

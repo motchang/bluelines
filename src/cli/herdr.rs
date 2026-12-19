@@ -65,6 +65,20 @@ fn output(command: &mut Command) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Whether `terminal-browser action -- eval` returned boolean `true`, handling
+/// both plain output (`true`) and agent-browser JSON output
+/// (`{"success":true,"data":{"result":true}}`, e.g. under `AGENT_BROWSER_JSON`).
+fn eval_is_true(out: &str) -> bool {
+    let trimmed = out.trim();
+    if trimmed == "true" {
+        return true;
+    }
+    serde_json::from_str::<Value>(trimmed).is_ok_and(|v| {
+        v.get("success") == Some(&Value::Bool(true))
+            && v.pointer("/data/result") == Some(&Value::Bool(true))
+    })
+}
+
 /// The pane id in `herdr pane split` output.
 fn new_pane_id(split: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(split).ok()?;
@@ -310,7 +324,7 @@ impl Herdr<'_> {
                 .args(["action", "--browser", key, "--tab", tab])
                 .args(["--", "eval", ready_script]),
         );
-        Ok(out.is_some_and(|s| s.trim() == "true"))
+        Ok(out.is_some_and(|s| eval_is_true(&s)))
     }
 
     /// Clears the "agent is acting" marker an action leaves on a tab.
@@ -407,5 +421,23 @@ impl Herdr<'_> {
             Ok(s) => s.code().unwrap_or(1),
             Err(_) => 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_is_true_handles_plain_and_json_output() {
+        assert!(eval_is_true("true\n"));
+        assert!(eval_is_true(r#"{"success":true,"data":{"result":true}}"#));
+        assert!(!eval_is_true("false\n"));
+        assert!(!eval_is_true(""));
+        assert!(!eval_is_true(r#"{"success":true,"data":{"result":false}}"#));
+        assert!(!eval_is_true(r#"{"success":false,"data":{"result":true}}"#));
+        assert!(!eval_is_true(
+            r#"{"success":true,"data":{"result":"true"}}"#
+        ));
     }
 }
