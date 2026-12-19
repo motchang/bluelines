@@ -183,11 +183,19 @@ impl Session {
     /// surface was pointed at - what "the preview" means to someone who did
     /// not name one.
     fn browser(&self, file: Option<&OsStr>) -> Result<ExitCode, Failure> {
-        let file = match file {
-            Some(f) => self.named_file(f)?,
-            None => self.resume(Resume::Recent)?,
-        };
-        self.preview_in_browser(&file)
+        match file {
+            Some(f) => {
+                let file = resolve_file(f)?;
+                let opener = Self::require_opener()?;
+                self.server.ensure()?;
+                self.preview_in_browser(&file, opener)
+            }
+            None => {
+                let opener = Self::require_opener()?;
+                let file = self.resume(Resume::Recent)?;
+                self.preview_in_browser(&file, opener)
+            }
+        }
     }
 
     /// A file named on the command line, with our server up to show it.
@@ -286,25 +294,25 @@ impl Session {
         order.into_iter().find(|name| find_on_path(name).is_some())
     }
 
-    /// The whole of a browser preview once the file and server are settled.
+    fn require_opener() -> Result<&'static str, Failure> {
+        Self::find_opener().ok_or_else(|| {
+            Failure::new("no way to open a browser - neither open nor xdg-open is on PATH")
+        })
+    }
+
+    /// The whole of a browser preview once the file, opener and server are
+    /// settled.
     ///
-    /// The opener is looked up before the file is registered and run after:
-    /// registering navigates every page on this preview, a pane included, so
-    /// the failure knowable in advance - no opener at all - is reported while
-    /// nothing has changed yet. The file reaches the server before the tab
-    /// opens, so a new tab never renders whatever the server was holding.
+    /// The file reaches the server before a ticket is minted or the tab opens,
+    /// so a new tab never renders whatever the server was holding and no ticket
+    /// is spent on a file the server refuses.
     ///
     /// A tab already showing this file is left alone rather than joined by a
-    /// second one: registering the file has just reloaded it. The count is
-    /// taken before registering, because a page in the middle of that reload
-    /// has dropped its event stream and would not be counted.
-    fn preview_in_browser(&self, file: &Path) -> Result<ExitCode, Failure> {
-        let url = self.server.preview_url(file, "tab")?;
-        let Some(opener) = Self::find_opener() else {
-            return Err(Failure::new(format!(
-                "no way to open a browser - neither open nor xdg-open is on PATH; the preview is at {url}"
-            )));
-        };
+    /// second one: registering the file has just reloaded it, and no ticket is
+    /// minted. The count is taken before registering, because a page in the
+    /// middle of that reload has dropped its event stream and would not be
+    /// counted.
+    fn preview_in_browser(&self, file: &Path, opener: &str) -> Result<ExitCode, Failure> {
         let showing = self.server.tab_viewers(file);
         self.server.open(file, false)?;
         if showing > 0 {
@@ -314,12 +322,14 @@ impl Session {
             );
             return Ok(ExitCode::SUCCESS);
         }
+        let url = self.server.preview_url(file, "tab")?;
         let status = Process::new(opener).arg(&url).status();
         match status {
             Ok(s) if s.success() => {}
             Ok(s) => {
                 return Err(Failure::new(format!(
-                    "{opener} could not open {url} (exit status {})",
+                    "{opener} could not open the preview for {} (exit status {})",
+                    file.display(),
                     s.code().map_or("unknown".to_owned(), |c| c.to_string())
                 )));
             }
