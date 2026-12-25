@@ -836,6 +836,97 @@ fn a_linked_file_repointed_outside_the_root_is_not_served() {
 }
 
 #[test]
+fn raw_html_images_follow_the_same_rules_as_markdown_images() {
+    let server = Server::start();
+    let (_dir, top) = workdir();
+    let repo = top.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("docs/assets")).unwrap();
+    let doc = repo.join("docs/doc.md");
+    let demo = repo.join("docs/assets/demo.png");
+    let logo = repo.join("docs/assets/logo.svg");
+    let ampersand = repo.join("docs/assets/a&b.png");
+    let commented = repo.join("docs/assets/commented.png");
+    let secret = top.join("secret.png");
+    write(&demo, "png");
+    write(&logo, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    write(&ampersand, "png");
+    write(&commented, "png");
+    write(&secret, "secret");
+    write(
+        &doc,
+        "<p align=\"center\">\n  <img src=\"./assets/demo.png\" width=\"600\">\n</p>\n\n\
+         Inline <img src='assets/logo.svg?raw=true#view'> and \
+         <img src=\"/docs/assets/a&amp;b.png\"> and \
+         <img src=\"https://example.com/badge.svg\">.\n\n\
+         <img src=\"../../secret.png\">\n\n\
+         <img src=\"/../secret.png\">\n\n\
+         <img src=\"&#x2e;&#x2e;/&#x2e;&#x2e;/secret.png\">\n\n\
+         <img src=\"./doc.md\">\n\n\
+         <!-- <img src=\"./assets/commented.png\"> -->\n\n\
+         <div>\n<img src=\"https://evil.example/leak.png\" alt=\"\n\n\
+         <img src='./assets/demo.png# &#114;eferrerpolicy=unsafe-url x'>\n\n\
+         <img src='./assets/demo.png#/&#114;eferrerpolicy=unsafe-url'>\n",
+    );
+    server.open(&doc, Some(false));
+
+    let page = server.get(&format!("/?file={}", query(&doc)));
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains(&format!(
+        "src=\"/image?file={}&amp;key={}\" width=\"600\"",
+        query(&demo),
+        server.key
+    )));
+    assert!(page.body.contains(&format!(
+        "src=\"/image?file={}&amp;key={}#view\"",
+        query(&logo),
+        server.key
+    )));
+    assert!(page.body.contains(&format!(
+        "src=\"/image?file={}&amp;key={}\"",
+        query(&ampersand),
+        server.key
+    )));
+    assert!(page.body.contains("src=\"https://example.com/badge.svg\""));
+    assert!(!page.body.contains(&query(&secret)));
+    assert!(!page.body.contains(&query(&commented)));
+    assert!(!page.body.contains(&format!("/image?file={}", query(&doc))));
+    // Fragment delimiters must be percent-encoded so an entity-encoded
+    // fragment cannot smuggle a referrerpolicy attribute across HTML blocks.
+    assert!(page.body.contains("#%20referrerpolicy=unsafe-url%20x\""));
+    assert!(page.body.contains("#%2Freferrerpolicy=unsafe-url\""));
+    assert!(!page.body.contains(" referrerpolicy=unsafe-url"));
+    assert!(!page.body.contains("/referrerpolicy=unsafe-url"));
+
+    for allowed in [&demo, &logo, &ampersand] {
+        assert_eq!(
+            server
+                .get(&format!("/image?file={}", query(allowed)))
+                .status,
+            200,
+            "{}",
+            allowed.display()
+        );
+    }
+    for denied in [&secret, &commented, &doc] {
+        assert_eq!(
+            server.get(&format!("/image?file={}", query(denied))).status,
+            404,
+            "{}",
+            denied.display()
+        );
+    }
+
+    // Repointing a registered raw HTML image outside the link root must 404.
+    std::fs::remove_file(&demo).unwrap();
+    std::os::unix::fs::symlink(&secret, &demo).unwrap();
+    assert_eq!(
+        server.get(&format!("/image?file={}", query(&demo))).status,
+        404
+    );
+}
+
+#[test]
 fn bare_root_shows_the_current_file() {
     let server = Server::start();
     let page = server.get("/");
