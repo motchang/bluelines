@@ -1352,6 +1352,7 @@ impl LinkRewriter {
             .append_pair("key", &self.key)
             .finish();
         self.documents.push(file);
+        let hash = encode_fragment(&hash);
         Some(format!("/?{params}{hash}"))
     }
 
@@ -1365,6 +1366,7 @@ impl LinkRewriter {
             .append_pair("key", &self.key)
             .finish();
         self.images.push((file, content_type));
+        let hash = encode_fragment(&hash);
         Some(format!("/image?{params}{hash}"))
     }
 
@@ -1456,6 +1458,33 @@ fn link_base(file: &Path, bound: &Path) -> PathBuf {
     } else {
         bound.to_path_buf()
     }
+}
+
+/// Characters percent-encoded in a rewritten URL's `#fragment`: controls,
+/// ASCII whitespace, quotes, angle brackets, backtick, backslash, `/` and `=`.
+/// Encoding these keeps a rewritten URL free of HTML attribute separators even
+/// if an earlier raw HTML block left a quoted attribute unclosed.
+const FRAGMENT_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'\'')
+    .add(b'<')
+    .add(b'>')
+    .add(b'`')
+    .add(b'\\')
+    .add(b'/')
+    .add(b'=');
+
+/// Percent-encodes the body of a `#fragment` (if non-empty), keeping `#` and
+/// already-encoded `%XX` sequences intact.
+fn encode_fragment(hash: &str) -> String {
+    let Some(fragment) = hash.strip_prefix('#') else {
+        return String::new();
+    };
+    format!(
+        "#{}",
+        percent_encoding::utf8_percent_encode(fragment, FRAGMENT_ENCODE)
+    )
 }
 
 /// A local reference split into its path and its `#fragment`, with any
@@ -1793,6 +1822,21 @@ mod tests {
             Some(format!("/image?file={logo}&key=k"))
         );
         assert_eq!(links.rewrite(Reference::Link, "?tab=readme"), None);
+    }
+
+    #[test]
+    fn fragments_encode_attribute_delimiters() {
+        assert_eq!(encode_fragment(""), "");
+        assert_eq!(encode_fragment("#view"), "#view");
+        assert_eq!(encode_fragment("#hello%20world"), "#hello%20world");
+        assert_eq!(
+            encode_fragment("# referrerpolicy=unsafe-url x"),
+            "#%20referrerpolicy%3Dunsafe-url%20x"
+        );
+        assert_eq!(
+            encode_fragment("#/referrerpolicy=unsafe-url\"'<>`\\"),
+            "#%2Freferrerpolicy%3Dunsafe-url%22%27%3C%3E%60%5C"
+        );
     }
 
     #[test]

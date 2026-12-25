@@ -9,6 +9,7 @@
 //! the table of contents is left to the server too, built from the headings
 //! returned alongside the body.
 
+use std::ops::Range;
 use std::path::Path;
 
 use comrak::nodes::{AlertType, AstNode, NodeHtmlBlock, NodeValue};
@@ -63,9 +64,10 @@ pub struct Rendered {
 
 /// Renders a markdown document to HTML.
 ///
-/// `rewrite` is called once for every link destination and image source, in
-/// document order. Returning `Some(url)` replaces the URL; `None` leaves it as
-/// the document wrote it.
+/// `rewrite` is called once for every link destination and image source —
+/// including the `src` attribute of raw HTML `<img>` tags — in document order.
+/// Returning `Some(url)` replaces the URL; `None` leaves it as the document
+/// wrote it.
 ///
 /// Raw HTML in the document is passed through, with the tags in
 /// [`FILTERED_TAGS`] neutralised: the page is served under a nonce-only script
@@ -86,7 +88,7 @@ pub fn render(
     // the heading is rendered on its own below.
     // Raw HTML is filtered before then too, for the same reason.
     for node in &nodes {
-        filter_raw_html(node);
+        filter_raw_html(node, rewrite);
         let mut ast = node.data_mut();
         let (kind, link) = match ast.value {
             NodeValue::Link(ref mut link) => (Reference::Link, link),
@@ -188,17 +190,328 @@ const FILTERED_TAGS: [&str; 12] = [
     "link",
 ];
 
-/// Applies [`filter_tags`] to a raw HTML node; other nodes are left alone.
-fn filter_raw_html<'a>(node: &'a AstNode<'a>) {
-    match node.data_mut().value {
-        NodeValue::HtmlBlock(ref mut block) => {
-            block.literal = disarm_referrer_policy(&filter_tags(&block.literal));
-        }
-        NodeValue::HtmlInline(ref mut literal) => {
-            *literal = disarm_referrer_policy(&filter_tags(literal));
-        }
-        _ => {}
+/// Applies [`filter_tags`], [`disarm_referrer_policy`], and raw HTML `<img>`
+/// `src` rewriting to a raw HTML node; other nodes are left alone.
+fn filter_raw_html<'a>(
+    node: &'a AstNode<'a>,
+    rewrite: &mut dyn FnMut(Reference, &str) -> Option<String>,
+) {
+    let mut ast = node.data_mut();
+    let literal = match ast.value {
+        NodeValue::HtmlBlock(ref mut block) => &mut block.literal,
+        NodeValue::HtmlInline(ref mut literal) => literal,
+        _ => return,
+    };
+    let filtered = disarm_referrer_policy(&filter_tags(literal));
+    *literal = rewrite_html_images(&filtered, rewrite);
+}
+
+/// A `src` attribute value inside an `<img>` start tag.
+struct SrcValue {
+    /// Byte range of the attribute value in the HTML string, quotes included.
+    span: Range<usize>,
+    /// Byte range of the unquoted value text inside `span`.
+    inner: Range<usize>,
+}
+
+/// Rewrites the first `src` attribute on each complete raw HTML `<img>` start
+/// tag through `rewrite`, leaving comments, other tags, and unrewritten tags
+/// byte-for-byte intact.
+fn rewrite_html_images(
+    html: &str,
+    rewrite: &mut dyn FnMut(Reference, &str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find('<') {
+        let lt = pos + rel;
+        out.push_str(&html[pos..lt]);
+        pos = step_from_lt(html, lt, rewrite, &mut out);
     }
+    out.push_str(&html[pos..]);
+    out
+}
+
+/// Processes one `<` at `lt`, appends the emitted slice to `out`, and returns
+/// the byte index to resume scanning from.
+fn step_from_lt(
+    html: &str,
+    lt: usize,
+    rewrite: &mut dyn FnMut(Reference, &str) -> Option<String>,
+    out: &mut String,
+) -> usize {
+    let rest = &html[lt..];
+    if rest.starts_with("<!--") {
+        let end = skip_html_comment(html, lt);
+        out.push_str(&html[lt..end]);
+        return end;
+    }
+    if rest.starts_with("<![CDATA[") {
+        let end = skip_cdata(html, lt);
+        out.push_str(&html[lt..end]);
+        return end;
+    }
+    if rest.starts_with("</") {
+        let end = skip_end_tag(html, lt);
+        out.push_str(&html[lt..end]);
+        return end;
+    }
+    if rest.starts_with("<!") || rest.starts_with("<?") {
+        let end = skip_until_gt(html, lt);
+        out.push_str(&html[lt..end]);
+        return end;
+    }
+    if rest.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) {
+        return rewrite_start_tag(html, lt, rewrite, out);
+    }
+    out.push('<');
+    lt + 1
+}
+
+/// Skips an HTML comment beginning at `lt` (`<!--`), following HTML5's abrupt
+/// closing forms (`<!-->`, `<!--->`) as well as `-->` and `--!>`.
+fn skip_html_comment(html: &str, lt: usize) -> usize {
+    let body = &html[lt + 4..];
+    if body.starts_with('>') {
+        return lt + 5;
+    }
+    if body.starts_with("->") {
+        return lt + 6;
+    }
+    find_comment_end(body).map_or(html.len(), |end| lt + 4 + end)
+}
+
+fn find_comment_end(body: &str) -> Option<usize> {
+    let normal = body.find("-->").map(|i| i + 3);
+    let bang = body.find("--!>").map(|i| i + 4);
+    match (normal, bang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn skip_cdata(html: &str, lt: usize) -> usize {
+    html[lt + 9..]
+        .find("]]>")
+        .map_or(html.len(), |i| lt + 9 + i + 3)
+}
+
+/// Skips an end tag beginning at `lt` (`</`). When followed by an ASCII letter,
+/// HTML5 parses attributes on end tags too (so a `>` inside quotes does not
+/// close the tag); otherwise it is a bogus comment ending at the first `>`.
+fn skip_end_tag(html: &str, lt: usize) -> usize {
+    if html
+        .as_bytes()
+        .get(lt + 2)
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return scan_tag(html, lt + 2, false).map_or(html.len(), |(end, _)| end);
+    }
+    skip_until_gt(html, lt)
+}
+
+fn skip_until_gt(html: &str, lt: usize) -> usize {
+    html[lt..].find('>').map_or(html.len(), |i| lt + i + 1)
+}
+
+/// Emits one start tag beginning at `lt`, rewriting its first `src` value when
+/// it is a complete `<img>` tag and `rewrite` accepts it.
+fn rewrite_start_tag(
+    html: &str,
+    lt: usize,
+    rewrite: &mut dyn FnMut(Reference, &str) -> Option<String>,
+    out: &mut String,
+) -> usize {
+    let Some((end, src)) = scan_tag(html, lt + 1, true) else {
+        out.push_str(&html[lt..]);
+        return html.len();
+    };
+    if let Some(src) = src {
+        let decoded = decode_html_entities(&html[src.inner]);
+        if let Some(url) = rewrite(Reference::Image, &decoded) {
+            out.push_str(&html[lt..src.span.start]);
+            out.push('"');
+            out.push_str(&escape_html(&url));
+            out.push('"');
+            out.push_str(&html[src.span.end..end]);
+            return end;
+        }
+    }
+    out.push_str(&html[lt..end]);
+    end
+}
+
+/// Scans a tag whose name starts at `name_start` (an ASCII letter). Returns
+/// the byte index just after its closing `>` and, when `capture_img_src` is
+/// true and the tag is `<img>`, the value span of its first `src` attribute.
+/// Returns `None` if the tag never closes before the end of input.
+fn scan_tag(
+    html: &str,
+    name_start: usize,
+    capture_img_src: bool,
+) -> Option<(usize, Option<SrcValue>)> {
+    let bytes = html.as_bytes();
+    let name_end = scan_tag_name_end(bytes, name_start);
+    let is_img = capture_img_src && html[name_start..name_end].eq_ignore_ascii_case("img");
+    let mut i = name_end;
+    let mut src: Option<Option<SrcValue>> = None;
+    while i < bytes.len() {
+        i = skip_ws_and_slash(bytes, i);
+        let &ch = bytes.get(i)?;
+        if ch == b'>' {
+            return Some((i + 1, src.flatten()));
+        }
+        let (attr_name, value, next) = parse_attribute(bytes, i)?;
+        if is_first_img_src(is_img, src.is_some(), &html[attr_name]) {
+            src = Some(value);
+        }
+        i = next;
+    }
+    None
+}
+
+fn is_first_img_src(is_img: bool, captured: bool, name: &str) -> bool {
+    is_img && !captured && name.eq_ignore_ascii_case("src")
+}
+
+fn scan_tag_name_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !is_tag_name_end(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn is_tag_name_end(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'/' | b'>')
+}
+
+fn skip_ws_and_slash(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Parses one attribute starting at `start`, returning its name range, optional
+/// value range, and the byte index after the attribute. Returns `None` if a
+/// quoted value runs to EOF without closing.
+fn parse_attribute(bytes: &[u8], start: usize) -> Option<(Range<usize>, Option<SrcValue>, usize)> {
+    // Always consume at least one byte (matching HTML5 when `=` starts a name)
+    // so the caller's loop strictly advances.
+    let mut end = start + 1;
+    while end < bytes.len() && !is_attr_name_end(bytes[end]) {
+        end += 1;
+    }
+    let after_name = skip_ws(bytes, end);
+    if bytes.get(after_name) != Some(&b'=') {
+        return Some((start..end, None, after_name));
+    }
+    let val_start = skip_ws(bytes, after_name + 1);
+    let (value, next) = parse_attr_value(bytes, val_start)?;
+    Some((start..end, value, next))
+}
+
+fn is_attr_name_end(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'=' | b'/' | b'>')
+}
+
+/// Parses the value after `=` starting at `start`. Returns `None` if the input
+/// ends before the value (or its closing quote) completes.
+fn parse_attr_value(bytes: &[u8], start: usize) -> Option<(Option<SrcValue>, usize)> {
+    let first = *bytes.get(start)?;
+    if first == b'>' {
+        return Some((None, start));
+    }
+    if matches!(first, b'"' | b'\'') {
+        let rel = bytes[start + 1..].iter().position(|&b| b == first)?;
+        let close = start + 1 + rel;
+        let value = SrcValue {
+            span: start..close + 1,
+            inner: start + 1..close,
+        };
+        return Some((Some(value), close + 1));
+    }
+    let end = scan_unquoted_value_end(bytes, start);
+    let value = SrcValue {
+        span: start..end,
+        inner: start..end,
+    };
+    Some((Some(value), end))
+}
+
+fn scan_unquoted_value_end(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        i += 1;
+    }
+    i
+}
+
+/// Decodes standard HTML character references (`&amp;`, `&lt;`, `&gt;`,
+/// `&quot;`, `&apos;`, and decimal/hex numeric references) in an attribute
+/// value; unrecognised `&` sequences are left as written.
+fn decode_html_entities(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some((ch, consumed)) = parse_entity(after) {
+            out.push(ch);
+            rest = &after[consumed..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses a semicolon-terminated character reference immediately after `&`,
+/// returning the decoded character and the byte count including `;`.
+fn parse_entity(after_amp: &str) -> Option<(char, usize)> {
+    // Cap the scan length so a value with many `&` and no `;` stays linear.
+    let semi = after_amp
+        .as_bytes()
+        .iter()
+        .take(16)
+        .position(|&b| b == b';')?;
+    let entity = &after_amp[..semi];
+    let ch = decode_entity(entity)?;
+    Some((ch, semi + 1))
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    if let Some(num) = entity.strip_prefix('#') {
+        return decode_numeric_entity(num);
+    }
+    match entity {
+        "amp" | "AMP" => Some('&'),
+        "lt" | "LT" => Some('<'),
+        "gt" | "GT" => Some('>'),
+        "quot" | "QUOT" => Some('"'),
+        "apos" => Some('\''),
+        _ => None,
+    }
+}
+
+fn decode_numeric_entity(num: &str) -> Option<char> {
+    let (digits, radix) = match num.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16),
+        None => (num, 10),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    (code != 0).then(|| char::from_u32(code)).flatten()
 }
 
 /// Neutralises every opening or closing tag in [`FILTERED_TAGS`] by escaping
@@ -576,5 +889,161 @@ mod tests {
             "{}",
             rendered.html
         );
+    }
+
+    #[test]
+    fn raw_html_img_src_is_rewritten() {
+        let source = "<p align=\"center\">\n  <img\n    alt=\"Demo\"\n    src=\"./assets/demo.png\"\n    width=\"600\"\n  />\n</p>\n\n\
+            Inline <img alt='a > b' src='dir/pic.png'> and <img src=unquoted.png width=100> and <IMG SRC=\"upper.png\" />.\n\n\
+            ## <img src=\"icon.png\" width=\"16\"> Heading\n";
+        let mut seen = Vec::new();
+        let rendered = render(source, &mut |kind, url| {
+            seen.push((kind, url.to_owned()));
+            Some(format!("/image?file={url}&key=k"))
+        });
+        assert_eq!(
+            seen,
+            [
+                (Reference::Image, "./assets/demo.png".to_owned()),
+                (Reference::Image, "dir/pic.png".to_owned()),
+                (Reference::Image, "unquoted.png".to_owned()),
+                (Reference::Image, "upper.png".to_owned()),
+                (Reference::Image, "icon.png".to_owned()),
+            ]
+        );
+        assert!(
+            rendered
+                .html
+                .contains("src=\"/image?file=./assets/demo.png&amp;key=k\""),
+            "{}",
+            rendered.html
+        );
+        assert!(rendered.html.contains("width=\"600\""), "{}", rendered.html);
+        assert!(
+            rendered
+                .html
+                .contains("<img alt='a > b' src=\"/image?file=dir/pic.png&amp;key=k\">"),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<img src=\"/image?file=unquoted.png&amp;key=k\" width=100>"),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered.headings[0]
+                .html
+                .contains("src=\"/image?file=icon.png&amp;key=k\""),
+            "{}",
+            rendered.headings[0].html
+        );
+    }
+
+    #[test]
+    fn raw_html_img_entities_and_escaping() {
+        let source = "<img src=\"a&amp;b.png\">\n\n\
+            <img src='a&#x20;b&#39;c.png'>\n\n\
+            <img src=\"&#+65;.png\">\n\n\
+            <img src='pic.svg#a\"b>c'>\n\n\
+            <img src='keep.png' width='50'>\n";
+        let mut seen = Vec::new();
+        let rendered = render(source, &mut |_, url| {
+            seen.push(url.to_owned());
+            (url != "keep.png").then(|| format!("/image?file={url}&key=k"))
+        });
+        assert_eq!(
+            seen,
+            [
+                "a&b.png",
+                "a b'c.png",
+                "&#+65;.png",
+                "pic.svg#a\"b>c",
+                "keep.png",
+            ]
+        );
+        assert!(
+            rendered
+                .html
+                .contains("src=\"/image?file=pic.svg#a&quot;b&gt;c&amp;key=k\""),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered.html.contains("<img src='keep.png' width='50'>"),
+            "{}",
+            rendered.html
+        );
+    }
+
+    #[test]
+    fn raw_html_img_ignores_non_targets_and_duplicates() {
+        let source = "<!-- <img src=\"commented.png\"> -->\n\n\
+            <!--><img src=\"after_short_comment.png\">\n\n\
+            <!---><img src=\"after_dash_comment.png\">\n\n\
+            <div title=\"<img src='in_attr.png'>\"></div>\n\n\
+            </div title=\"><img src='in_end_tag.png'>\">\n\n\
+            <svg><![CDATA[ > <img src=\"in_cdata.png\"> ]]></svg>\n\n\
+            <image src=\"svg_image.png\"><img-x src=\"custom.png\">\n\n\
+            <img data-src=\"data.png\" srcset=\"set.png\">\n\n\
+            <img src=\"first.png\" src=\"second.png\">\n\n\
+            <img src src=\"after_empty.png\">\n\n\
+            <div><img あ=\"1\" src=\"utf8_attr.png\" referrerpolicy=\"unsafe-url\"></div>\n\n\
+            `<img src=\"code.png\">`\n";
+        let mut seen = Vec::new();
+        let rendered = render(source, &mut |kind, url| {
+            seen.push((kind, url.to_owned()));
+            Some(format!("/rewritten/{url}"))
+        });
+        assert_eq!(
+            seen,
+            [
+                (Reference::Image, "after_short_comment.png".to_owned()),
+                (Reference::Image, "after_dash_comment.png".to_owned()),
+                (Reference::Image, "first.png".to_owned()),
+                (Reference::Image, "utf8_attr.png".to_owned()),
+            ]
+        );
+        assert!(
+            rendered
+                .html
+                .contains("<!-- <img src=\"commented.png\"> -->"),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered
+                .html
+                .contains("src=\"/rewritten/first.png\" src=\"second.png\""),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered
+                .html
+                .contains("src=\"/rewritten/utf8_attr.png\" data-referrerpolicy=\"unsafe-url\""),
+            "{}",
+            rendered.html
+        );
+    }
+
+    #[test]
+    fn raw_html_img_unclosed_tag_does_not_rewrite() {
+        let mut called = false;
+        let out = rewrite_html_images("<img src=\"a.png\" alt=\"unclosed", &mut |_, _| {
+            called = true;
+            Some("/x".to_owned())
+        });
+        assert!(!called);
+        assert_eq!(out, "<img src=\"a.png\" alt=\"unclosed");
+
+        let out = rewrite_html_images("<img src=\"a.png", &mut |_, _| {
+            called = true;
+            Some("/x".to_owned())
+        });
+        assert!(!called);
+        assert_eq!(out, "<img src=\"a.png");
     }
 }
