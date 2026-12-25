@@ -926,6 +926,84 @@ fn raw_html_images_follow_the_same_rules_as_markdown_images() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_directory_links_match_canonical_cli_paths() {
+    let server = Server::start();
+    let (_dir, top) = workdir();
+    let repo = top.join("repo");
+    let real_dir = repo.join("real");
+    let outside = top.join("outside");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let sym_dir = repo.join("sym");
+    let escape = repo.join("escape");
+    std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, &escape).unwrap();
+
+    let a = repo.join("a.md");
+    let b = real_dir.join("b.md");
+    let b_via_sym = sym_dir.join("b.md");
+    let pic = real_dir.join("pic.png");
+    let pic_via_sym = sym_dir.join("pic.png");
+    let secret = outside.join("secret.md");
+    write(
+        &a,
+        "[b](sym/b.md) [root](/sym/b.md) ![pic](sym/pic.png) [out](escape/secret.md)",
+    );
+    write(&b, "# b");
+    write(&pic, "png");
+    write(&secret, "secret");
+
+    server.open(&a, Some(false));
+    let page = server.get(&format!("/?file={}", query(&a)));
+    assert_eq!(page.status, 200);
+    // Links and images through a symlinked directory register under the real
+    // parent directory, matching what the CLI's resolve_file sends to /open.
+    let expected_link = format!(
+        "href=\"/?file={}&amp;surface=tab&amp;key={}\"",
+        query(&b),
+        server.key
+    );
+    assert_eq!(page.body.matches(&expected_link).count(), 2);
+    assert!(page.body.contains(&format!(
+        "src=\"/image?file={}&amp;key={}\"",
+        query(&pic),
+        server.key
+    )));
+    assert!(!page.body.contains(&query(&secret)));
+    assert_eq!(
+        server.get(&format!("/?file={}", query(&secret))).status,
+        404
+    );
+
+    let stream = server.events(&format!("/events?file={}&surface=tab", query(&b)));
+    assert_eq!(stream.status, 200);
+    // Both spellings refer to the same channel and viewer count.
+    assert_eq!(
+        server.get(&format!("/viewers?file={}", query(&b))).json()["count"],
+        1
+    );
+    assert_eq!(
+        server
+            .get(&format!("/viewers?file={}", query(&b_via_sym)))
+            .json()["count"],
+        1
+    );
+    assert_eq!(
+        server
+            .get(&format!("/image?file={}", query(&pic_via_sym)))
+            .status,
+        200
+    );
+
+    // Opening the canonical path from the CLI reloads the tab that followed
+    // the link through the symlinked directory.
+    assert_eq!(server.open(&b, Some(false)).status, 200);
+    assert!(stream.reloaded(RELOAD_WAIT));
+}
+
 #[test]
 fn bare_root_shows_the_current_file() {
     let server = Server::start();
