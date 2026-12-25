@@ -1461,9 +1461,12 @@ fn link_base(file: &Path, bound: &Path) -> PathBuf {
 }
 
 /// Characters percent-encoded in a rewritten URL's `#fragment`: controls,
-/// ASCII whitespace, quotes, angle brackets, backtick, backslash, `/` and `=`.
-/// Encoding these keeps a rewritten URL free of HTML attribute separators even
-/// if an earlier raw HTML block left a quoted attribute unclosed.
+/// ASCII whitespace, quotes, angle brackets, backtick, backslash, and `/`.
+/// Keeping whitespace and quotes out of rewritten URLs prevents a fragment
+/// from introducing a new HTML attribute even if an earlier raw HTML block
+/// left a quoted attribute unclosed (everything from `file=` to `>` stays a
+/// single unquoted attribute value), while keeping `=` intact for browser text
+/// fragments (`#:~:text=...`).
 const FRAGMENT_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b' ')
     .add(b'"')
@@ -1472,8 +1475,7 @@ const FRAGMENT_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b'>')
     .add(b'`')
     .add(b'\\')
-    .add(b'/')
-    .add(b'=');
+    .add(b'/');
 
 /// Percent-encodes the body of a `#fragment` (if non-empty), keeping `#` and
 /// already-encoded `%XX` sequences intact.
@@ -1814,6 +1816,12 @@ mod tests {
             links.rewrite(Reference::Link, "guide.md?plain=1#usage"),
             Some(format!("/?file={guide}&surface=tab&key=k#usage"))
         );
+        assert_eq!(
+            links.rewrite(Reference::Link, "guide.md#:~:text=Install%20the%20CLI"),
+            Some(format!(
+                "/?file={guide}&surface=tab&key=k#:~:text=Install%20the%20CLI"
+            ))
+        );
         let logo: String =
             form_urlencoded::byte_serialize(root.join("logo.png").to_string_lossy().as_bytes())
                 .collect();
@@ -1830,12 +1838,16 @@ mod tests {
         assert_eq!(encode_fragment("#view"), "#view");
         assert_eq!(encode_fragment("#hello%20world"), "#hello%20world");
         assert_eq!(
+            encode_fragment("#:~:text=Install%20the%20CLI"),
+            "#:~:text=Install%20the%20CLI"
+        );
+        assert_eq!(
             encode_fragment("# referrerpolicy=unsafe-url x"),
-            "#%20referrerpolicy%3Dunsafe-url%20x"
+            "#%20referrerpolicy=unsafe-url%20x"
         );
         assert_eq!(
             encode_fragment("#/referrerpolicy=unsafe-url\"'<>`\\"),
-            "#%2Freferrerpolicy%3Dunsafe-url%22%27%3C%3E%60%5C"
+            "#%2Freferrerpolicy=unsafe-url%22%27%3C%3E%60%5C"
         );
     }
 

@@ -283,11 +283,11 @@ fn skip_html_comment(html: &str, lt: usize) -> usize {
 
 fn find_comment_end(body: &str) -> Option<usize> {
     let normal = body.find("-->").map(|i| i + 3);
-    let bang = body.find("--!>").map(|i| i + 4);
-    match (normal, bang) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    let search = match normal {
+        Some(end) => &body[..end],
+        None => body,
+    };
+    search.find("--!>").map(|i| i + 4).or(normal)
 }
 
 fn skip_cdata(html: &str, lt: usize) -> usize {
@@ -983,6 +983,7 @@ mod tests {
         let source = "<!-- <img src=\"commented.png\"> -->\n\n\
             <!--><img src=\"after_short_comment.png\">\n\n\
             <!---><img src=\"after_dash_comment.png\">\n\n\
+            <!-- bang --!><img src=\"after_bang_comment.png\"><!-- end -->\n\n\
             <div title=\"<img src='in_attr.png'>\"></div>\n\n\
             </div title=\"><img src='in_end_tag.png'>\">\n\n\
             <svg><![CDATA[ > <img src=\"in_cdata.png\"> ]]></svg>\n\n\
@@ -1002,6 +1003,7 @@ mod tests {
             [
                 (Reference::Image, "after_short_comment.png".to_owned()),
                 (Reference::Image, "after_dash_comment.png".to_owned()),
+                (Reference::Image, "after_bang_comment.png".to_owned()),
                 (Reference::Image, "first.png".to_owned()),
                 (Reference::Image, "utf8_attr.png".to_owned()),
             ]

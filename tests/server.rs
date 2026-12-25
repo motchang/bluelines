@@ -893,9 +893,10 @@ fn raw_html_images_follow_the_same_rules_as_markdown_images() {
     assert!(!page.body.contains(&format!("/image?file={}", query(&doc))));
     // Fragment delimiters must be percent-encoded so an entity-encoded
     // fragment cannot smuggle a referrerpolicy attribute across HTML blocks.
-    assert!(page.body.contains("#%20referrerpolicy%3Dunsafe-url%20x\""));
-    assert!(page.body.contains("#%2Freferrerpolicy%3Dunsafe-url\""));
-    assert!(!page.body.contains("referrerpolicy=unsafe-url"));
+    assert!(page.body.contains("#%20referrerpolicy=unsafe-url%20x\""));
+    assert!(page.body.contains("#%2Freferrerpolicy=unsafe-url\""));
+    assert!(!page.body.contains(" referrerpolicy=unsafe-url"));
+    assert!(!page.body.contains("/referrerpolicy=unsafe-url"));
 
     for allowed in [&demo, &logo, &ampersand] {
         assert_eq!(
