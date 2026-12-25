@@ -555,7 +555,7 @@ impl Shared {
     /// tab never drags a pane on `/` onto a different file. Returns the
     /// resolved path and whether `last_opened` changed.
     fn register_file(&self, raw: &str, make_current: bool) -> Result<(PathBuf, bool), String> {
-        let file = resolve(&cwd(), Path::new(raw));
+        let file = resolve_file_path(&cwd(), Path::new(raw));
         if !render::is_markdown(&file) {
             return Err(format!("not a markdown file: {}", file.display()));
         }
@@ -576,16 +576,16 @@ impl Shared {
     /// The channel and file a request's `?file=` asks for, or `None` when it
     /// names a path that was never registered.
     fn target_for(&self, query: &Query) -> Option<(Key, Option<PathBuf>)> {
+        let file = query
+            .get("file")
+            .map(|raw| resolve_file_path(&cwd(), Path::new(raw)));
         let inner = self.lock();
-        match query.get("file") {
+        match file {
             None => Some((None, inner.last_opened.clone())),
-            Some(raw) => {
-                let file = resolve(&cwd(), Path::new(raw));
-                inner
-                    .registered
-                    .contains_key(&file)
-                    .then(|| (Some(file.clone()), Some(file)))
-            }
+            Some(file) => inner
+                .registered
+                .contains_key(&file)
+                .then(|| (Some(file.clone()), Some(file))),
         }
     }
 
@@ -747,9 +747,28 @@ fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
 }
 
+/// Resolves `path` against `base` the way the CLI's `resolve_file` does:
+/// canonicalizes the parent directory while keeping the final file name as
+/// written, so a symlinked directory collapses to its real path while a
+/// symlinked file stays registered under its own name. Falls back to lexical
+/// [`resolve`] when the parent cannot be canonicalized.
+fn resolve_file_path(base: &Path, path: &Path) -> PathBuf {
+    let joined = base.join(path);
+    let (Some(dir), Some(name)) = (joined.parent(), joined.file_name()) else {
+        return resolve(base, path);
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    dir.canonicalize()
+        .map_or_else(|_| resolve(base, path), |real_dir| real_dir.join(name))
+}
+
 /// `path` made absolute against `base` and normalized lexically: `.` dropped
-/// and `..` applied, without touching the file system. Symlinks are kept, so a
-/// path registers under the spelling it was opened with.
+/// and `..` applied, without touching the file system. Used as the fallback
+/// by [`resolve_file_path`] when the parent directory cannot be canonicalized.
 fn resolve(base: &Path, path: &Path) -> PathBuf {
     let joined = base.join(path);
     let mut out = PathBuf::new();
@@ -1105,7 +1124,7 @@ async fn image(state: &Shared, query: &Query) -> Response {
     let Some(raw) = query.get("file") else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
-    let file = resolve(&cwd(), Path::new(raw));
+    let file = resolve_file_path(&cwd(), Path::new(raw));
     let Some((content_type, bound)) = state.lock().images.get(&file).cloned() else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
@@ -1386,8 +1405,10 @@ impl LinkRewriter {
             .decode_utf8()
             .map_or_else(|_| path.to_owned(), |decoded| decoded.into_owned());
         let file = match decoded.strip_prefix('/') {
-            Some(from_root) => resolve(&self.base, Path::new(from_root.trim_start_matches('/'))),
-            None => resolve(&self.dir, Path::new(&decoded)),
+            Some(from_root) => {
+                resolve_file_path(&self.base, Path::new(from_root.trim_start_matches('/')))
+            }
+            None => resolve_file_path(&self.dir, Path::new(&decoded)),
         };
         if !file.is_file() || !inside(&file, &self.bound) {
             return None;
@@ -1638,6 +1659,40 @@ mod tests {
         assert_eq!(
             resolve(base, Path::new("/../../x.md")),
             PathBuf::from("/x.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_file_path_canonicalizes_parent_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = real_path(dir.path());
+        let real = top.join("real");
+        let sub = real.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("b.md");
+        std::fs::write(&target, "# b").unwrap();
+        std::fs::write(real.join("top.md"), "# top").unwrap();
+        std::os::unix::fs::symlink(&sub, top.join("sym_sub")).unwrap();
+        std::os::unix::fs::symlink(&target, real.join("link.md")).unwrap();
+
+        // Symlinked directory collapses to its real directory.
+        assert_eq!(resolve_file_path(&top, Path::new("sym_sub/b.md")), target);
+        // `..` after a symlinked directory follows the symlink first, matching
+        // `dir.canonicalize()?.join(name)` in the CLI.
+        assert_eq!(
+            resolve_file_path(&top, Path::new("sym_sub/../top.md")),
+            real.join("top.md")
+        );
+        // A symlinked file keeps its own name under its canonical parent.
+        assert_eq!(
+            resolve_file_path(&top, Path::new("sym_sub/../link.md")),
+            real.join("link.md")
+        );
+        // Missing parent falls back to lexical normalization.
+        assert_eq!(
+            resolve_file_path(&top, Path::new("missing/../b.md")),
+            top.join("b.md")
         );
     }
 
